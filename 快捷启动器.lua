@@ -10,6 +10,8 @@ local SCRIPT_LIST = {
     { name = "多功能脚本", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/feitian.txt" },
     { name = "绘制与吸附", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/绘制与吸附.txt" },
     { name = "强制跳跃", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/强制跳跃.txt" },
+    { name = "次元斩", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/次元斩.txt" },
+    { name = "记录传送", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/记录传送.txt" },
 }
 
 local MIRRORS = {
