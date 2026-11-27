@@ -24,12 +24,11 @@ local returnEnabled = false
 local isReturning = false
 local hasClearedReturned = false 
 local protectedMobs = setmetatable({}, {__mode = "k"})
+local protectNotes = {} -- 【新增】专门用于存储保护列表的备注
 local returnData = nil
 local currentTeleportCF = nil
 local pendingMobs = {} 
-local mobNotes = {} -- 用于存储备注
-local VirtualUser = nil
-pcall(function() VirtualUser = game:GetService("VirtualUser") end)
+local mobNotes = {} -- 用于存储目标列表备注
 
 local MobFingerprints = {} 
 
@@ -213,11 +212,9 @@ end
 
 local mainBtn = createBtn("开启次元斩: 关", 26, 26, Color3.fromRGB(80, 80, 100))
 
--- 修改这里：初始文字改为“长按列表”
 local protectBtn = createBtn("🎯 短按保护/长按列表", 56, 20, Color3.fromRGB(200, 150, 50))
 protectBtn.Size = UDim2.new(0.48, -15, 0, 20)
 
--- 按钮提示：长按管理
 local addSameTypeBtn = createBtn("🔍 同类添加/长按管理", 56, 20, Color3.fromRGB(100, 150, 200))
 addSameTypeBtn.Size = UDim2.new(0.48, -15, 0, 20)
 addSameTypeBtn.Position = UDim2.new(0.52, 5, 0, 56)
@@ -355,13 +352,23 @@ makeDraggable(mainFrame, titleBar)
 makeDraggable(miniFrame, miniFrame)
 
 collapseBtn.MouseButton1Click:Connect(function()
+    miniFrame.Position = UDim2.new(
+        mainFrame.Position.X.Scale, 
+        mainFrame.Position.X.Offset + 120, 
+        mainFrame.Position.Y.Scale, 
+        mainFrame.Position.Y.Offset
+    )
     mainFrame.Visible = false
-    miniFrame.Position = mainFrame.Position
     miniFrame.Visible = true
 end)
 expandBtn.MouseButton1Click:Connect(function()
+    mainFrame.Position = UDim2.new(
+        miniFrame.Position.X.Scale, 
+        miniFrame.Position.X.Offset - 120, 
+        miniFrame.Position.Y.Scale, 
+        miniFrame.Position.Y.Offset
+    )
     miniFrame.Visible = false
-    mainFrame.Position = miniFrame.Position
     mainFrame.Visible = true
 end)
 
@@ -430,12 +437,45 @@ end)
 local function getMobSignature(model)
     local tAttr = model:GetAttribute("Type")
     if tAttr then return "Type_" .. tostring(tAttr) end
-    local baseName = model.Name:gsub("%d+", ""):gsub("%s+", "")
+    local baseName = model.Name:gsub("[%d_%s%-%.]", "") 
     return "Name_" .. baseName
 end
 
+-- 【核心修复1】严苛的存活判定，拦截尸体、透明和死亡状态
 local function isMobAlive(model)
-    if not model or not model.Parent or model.Parent.Name ~= "ENTITY_CONTAINER" then return false end
+    if not model or not model.Parent then return false end
+    if model == player.Character then return false end
+    
+    -- 拦截名字和文件夹里的死亡特征
+    local parentName = string.lower(model.Parent.Name)
+    if parentName:find("debris") or parentName:find("corpse") or parentName:find("trash") then return false end
+    local lowerName = string.lower(model.Name)
+    if lowerName:find("dead") or lowerName:find("corpse") or lowerName:find("dying") then return false end
+
+    -- 严格判定 Humanoid (如果有的话)
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        if humanoid.Health <= 0 then return false end
+    end
+    
+    -- 透明度与实体判定 (解决慢慢淡出、卡半空问题)
+    local hasBasePart = false
+    local hasVisiblePart = false
+    for _, child in ipairs(model:GetDescendants()) do
+        if child:IsA("BasePart") then
+            hasBasePart = true
+            if child.Name ~= "HumanoidRootPart" and child.Transparency < 0.85 then
+                hasVisiblePart = true
+                break
+            end
+        end
+    end
+    
+    if not hasBasePart or not hasVisiblePart then
+        return false
+    end
+
+    -- 自主学习特征拦截
     local sig = getMobSignature(model)
     local learnedRule = MobFingerprints[sig]
     if learnedRule then
@@ -449,10 +489,8 @@ local function isMobAlive(model)
             if not model:FindFirstChild("HumanoidRootPart") then return false end
         end
     end
-    for _, child in ipairs(model:GetChildren()) do
-        if child:IsA("BasePart") then return true end
-    end
-    return false
+
+    return true
 end
 
 local function learnDeathPattern(model)
@@ -472,6 +510,9 @@ end
 local function getMainPart(model)
     return model:FindFirstChild("HumanoidRootPart") 
         or model:FindFirstChild("Head") 
+        or model:FindFirstChild("Torso")
+        or model:FindFirstChild("UpperTorso")
+        or model:FindFirstChild("LowerTorso")
         or model.PrimaryPart 
         or model:FindFirstChildWhichIsA("BasePart")
 end
@@ -488,7 +529,7 @@ local function getScreenMobs()
     local myPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
     
     for _, obj in ipairs(container:GetChildren()) do
-        if obj:IsA("Model") and not protectedMobs[obj] and isMobAlive(obj) then
+        if obj:IsA("Model") and obj ~= char and not protectedMobs[obj] and isMobAlive(obj) then
             local mainPart = getMainPart(obj)
             if mainPart and isValidDistance(myPos, mainPart.Position) then
                 local sp, onScreen = camera:WorldToViewportPoint(mainPart.Position)
@@ -684,7 +725,7 @@ local function openManageWindow()
     end)
 end
 
--- 【新增】保护列表管理界面 UI
+-- 【新增】保护列表管理界面 UI (支持备注)
 local function openProtectManageWindow()
     local manageDlg = Instance.new("ScreenGui")
     manageDlg.Name = "ProtectManageWindow"
@@ -697,7 +738,7 @@ local function openProtectManageWindow()
     bg.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
     bg.Parent = manageDlg
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
-    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(255, 200, 100); bs.Parent = bg -- 改成金黄色边框区分
+    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(255, 200, 100); bs.Parent = bg 
 
     local title = Instance.new("TextLabel")
     title.Size = UDim2.new(1, -20, 0, 25)
@@ -740,7 +781,6 @@ local function openProtectManageWindow()
 
         local index = 1
         for mob, _ in pairs(protectedMobs) do
-            -- 检查模型是否还存在
             if mob and mob.Parent then
                 local row = Instance.new("Frame")
                 row.Size = UDim2.new(1, -4, 0, 30)
@@ -748,21 +788,39 @@ local function openProtectManageWindow()
                 row.Parent = scroll
                 local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 4); rc.Parent = row
 
+                local note = protectNotes[mob] or mob.Name
                 local nameLbl = Instance.new("TextLabel")
-                nameLbl.Size = UDim2.new(1, -60, 1, 0)
+                nameLbl.Size = UDim2.new(1, -95, 1, 0)
                 nameLbl.Position = UDim2.new(0, 5, 0, 0)
                 nameLbl.BackgroundTransparency = 1
-                nameLbl.Text = index .. ". " .. mob.Name
+                nameLbl.Text = index .. ". " .. note
                 nameLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
                 nameLbl.Font = Enum.Font.Gotham; nameLbl.TextSize = 10
                 nameLbl.TextXAlignment = Enum.TextXAlignment.Left
                 nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
                 nameLbl.Parent = row
 
+                -- 【新增】备注按钮
+                local noteBtn = Instance.new("TextButton")
+                noteBtn.Size = UDim2.new(0, 35, 0, 20)
+                noteBtn.Position = UDim2.new(1, -85, 0, 5)
+                noteBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 180)
+                noteBtn.Text = "备注"; noteBtn.TextColor3 = Color3.new(1, 1, 1)
+                noteBtn.Font = Enum.Font.GothamBold; noteBtn.TextSize = 9
+                noteBtn.Parent = row
+                local nbc = Instance.new("UICorner"); nbc.CornerRadius = UDim.new(0, 3); nbc.Parent = noteBtn
+
+                noteBtn.MouseButton1Click:Connect(function()
+                    showInputDialog("输入保护备注 [" .. mob.Name .. "]", note, function(text)
+                        protectNotes[mob] = text
+                        refreshList()
+                    end)
+                end)
+
                 -- 取消保护按钮
                 local delBtn = Instance.new("TextButton")
-                delBtn.Size = UDim2.new(0, 50, 0, 20)
-                delBtn.Position = UDim2.new(1, -55, 0, 5)
+                delBtn.Size = UDim2.new(0, 45, 0, 20)
+                delBtn.Position = UDim2.new(1, -45, 0, 5)
                 delBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
                 delBtn.Text = "移除"; delBtn.TextColor3 = Color3.new(1, 1, 1)
                 delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 9
@@ -771,12 +829,14 @@ local function openProtectManageWindow()
 
                 delBtn.MouseButton1Click:Connect(function()
                     protectedMobs[mob] = nil
+                    protectNotes[mob] = nil
                     refreshList()
                 end)
                 
                 index = index + 1
             else
-                protectedMobs[mob] = nil -- 清理已销毁的引用
+                protectedMobs[mob] = nil
+                protectNotes[mob] = nil
             end
         end
     end
@@ -795,6 +855,7 @@ local function openProtectManageWindow()
 
     clearAllBtn.MouseButton1Click:Connect(function()
         protectedMobs = setmetatable({}, {__mode = "k"})
+        protectNotes = {}
         manageDlg:Destroy()
         updateStatus("状态: 已清空所有保护")
     end)
@@ -828,7 +889,6 @@ addSameTypeBtn.InputEnded:Connect(function(input)
     
     local duration = tick() - pressTime
     if duration < 0.5 then
-        -- 短按：添加同类
         local targetMob = getMobUnderCrosshair()
         if not targetMob then
             updateStatus("状态: 准星未对准生物!", false)
@@ -839,7 +899,7 @@ addSameTypeBtn.InputEnded:Connect(function(input)
         local collected = {}
         local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
         for _, obj in ipairs(container:GetChildren()) do
-            if obj:IsA("Model") and not protectedMobs[obj] and isMobAlive(obj) then
+            if obj ~= player.Character and obj:IsA("Model") and not protectedMobs[obj] and isMobAlive(obj) then
                 if getMobSignature(obj) == sig then
                     local mainPart = getMainPart(obj)
                     if mainPart then table.insert(collected, {model = obj, part = mainPart}) end
@@ -863,7 +923,7 @@ addSameTypeBtn.InputEnded:Connect(function(input)
     end
 end)
 
--- 保护按钮逻辑（修改了长按打开新列表）
+-- 保护按钮逻辑
 pressTime = 0
 longPressTriggered = false
 pressInput = nil
@@ -878,7 +938,6 @@ protectBtn.InputBegan:Connect(function(input)
             task.wait(0.5)
             if not longPressTriggered and pressInput == input then
                 longPressTriggered = true
-                -- 修改这里：长按打开保护管理列表
                 openProtectManageWindow()
             end
         end)
@@ -902,6 +961,7 @@ protectBtn.InputEnded:Connect(function(input)
         if protectedMobs[mob] then
             showDialog("🛡 取消保护", "目标已在保护列表，确定取消保护吗？", function()
                 protectedMobs[mob] = nil
+                protectNotes[mob] = nil
                 updateStatus("状态: 已取消保护目标")
             end)
         else
@@ -1059,7 +1119,7 @@ local function getValidMobs()
     local myPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
 
     for _, obj in ipairs(container:GetChildren()) do
-        if obj:IsA("Model") and not protectedMobs[obj] then
+        if obj ~= char and obj:IsA("Model") and not protectedMobs[obj] then
             if isMobAlive(obj) then
                 local mainPart = getMainPart(obj)
                 if mainPart and isValidDistance(myPos, mainPart.Position) then
@@ -1091,6 +1151,14 @@ function startTeleportAttack()
 
     task.spawn(function()
         while isFiring do
+            -- 实时读取界面数值
+            CONFIG.tickRate = tonumber(tickBox.Text) or 0.2
+            CONFIG.offsetX = tonumber(offXBox.Text) or 0
+            CONFIG.offsetY = tonumber(offYBox.Text) or 8
+            CONFIG.offsetZ = tonumber(offZBox.Text) or 0
+            CONFIG.maxDistance = tonumber(distBox.Text) or 99999
+            if CONFIG.maxDistance <= 0 then CONFIG.maxDistance = 99999 end
+
             local char = player.Character
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local tool = char and char:FindFirstChildOfClass("Tool")
@@ -1105,8 +1173,10 @@ function startTeleportAttack()
                 if CONFIG.scanMode == "screen" then
                     for i = #pendingMobs, 1, -1 do
                         local data = pendingMobs[i]
-                        if not isMobAlive(data.model) or not data.part or not data.part.Parent or not isValidDistance(hrp.Position, data.part.Position) then
+                        -- 【核心修复】如果在列表中被保护了，或者死了，或者变透明了，立刻剔除
+                        if protectedMobs[data.model] or not isMobAlive(data.model) or not data.part or not data.part.Parent or not isValidDistance(hrp.Position, data.part.Position) then
                             table.remove(pendingMobs, i)
+                            currentTeleportCF = nil -- 【修复卡半空】清空坐标
                         else
                             table.insert(currentTargets, data)
                         end
@@ -1116,6 +1186,7 @@ function startTeleportAttack()
                         isFiring = false
                         mainBtn.Text = "开启次元斩: 关"
                         mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+                        currentTeleportCF = nil -- 【修复卡半空】
                         
                         CONFIG.scanMode = "global"
                         scanModeBtn.Text = "扫描: 全图"
@@ -1163,13 +1234,18 @@ function startTeleportAttack()
                         local targetPart = data.part
                         if not targetPart or not targetPart.Parent then continue end
                         if not isValidDistance(hrp.Position, targetPart.Position) then continue end
+                        
+                        -- 【核心修复】再次检查保护状态
+                        if protectedMobs[targetMob] then continue end
 
                         local trackStart = tick()
                         while tick() - trackStart < CONFIG.tickRate do
                             if not isFiring or isReturning then break end
                             
-                            if not isMobAlive(targetMob) or not targetPart.Parent then 
+                            -- 循环内部也要双重检查！如果中途被保护或死亡，立刻打断
+                            if protectedMobs[targetMob] or not isMobAlive(targetMob) or not targetPart.Parent then 
                                 learnDeathPattern(targetMob)
+                                currentTeleportCF = nil -- 【修复卡半空】
                                 break 
                             end
 
@@ -1186,12 +1262,6 @@ function startTeleportAttack()
                             end)
 
                             if tool then pcall(function() tool:Activate() end) end
-                            if VirtualUser then
-                                pcall(function()
-                                    VirtualUser:CaptureController()
-                                    VirtualUser:ClickButton1(Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2))
-                                end)
-                            end
 
                             RunService.Heartbeat:Wait()
                         end
@@ -1240,6 +1310,7 @@ exitBtn.MouseButton1Click:Connect(function()
     isReturning = false
     currentTeleportCF = nil
     protectedMobs = setmetatable({}, {__mode = "k"})
+    protectNotes = {}
     MobFingerprints = {}
     pendingMobs = {}
     mobNotes = {}
