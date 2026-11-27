@@ -16,19 +16,32 @@ local CONFIG = {
     offsetZ = 0,
     maxDistance = 99999, 
     freezePlayer = false,
+    aimMode = "chest",
+    aimPartName = nil,
+    targetMode = "nearest",
+    spotRadius = 100,
     scanMode = "global"
 }
 
 local isFiring = false
+local autoFaceEnabled = false 
+local aimMode = CONFIG.aimMode
+local aimPartName = nil
+local currentFaceTarget = nil
+local aimPointCache = setmetatable({}, {__mode = "k"})
+local openAimWindow
+
+local deadMobs = setmetatable({}, {__mode = "k"})
+local seenHealthBar = setmetatable({}, {__mode = "k"})
 local returnEnabled = false
 local isReturning = false
 local hasClearedReturned = false 
 local protectedMobs = setmetatable({}, {__mode = "k"})
-local protectNotes = {} -- 【新增】专门用于存储保护列表的备注
+local protectNotes = {} 
 local returnData = nil
 local currentTeleportCF = nil
 local pendingMobs = {} 
-local mobNotes = {} -- 用于存储目标列表备注
+local mobNotes = {} 
 
 local MobFingerprints = {} 
 
@@ -159,9 +172,10 @@ screenGui.IgnoreGuiInset = true
 screenGui.DisplayOrder = 999
 screenGui.Parent = _guiParent
 
+-- 【优化】整体高度压缩至 305，整体向上偏移
 local mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 230, 0, 330) 
-mainFrame.Position = UDim2.new(0.5, -115, 0.5, -165)
+mainFrame.Size = UDim2.new(0, 230, 0, 305) 
+mainFrame.Position = UDim2.new(0.5, -115, 0.5, -152)
 mainFrame.BackgroundColor3 = Color3.fromRGB(25, 20, 30)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -210,46 +224,47 @@ local function createBtn(text, y, h, color, parent)
     return b
 end
 
-local mainBtn = createBtn("开启次元斩: 关", 26, 26, Color3.fromRGB(80, 80, 100))
+-- 【排版微调】所有 Y 轴坐标整体上移
+local mainBtn = createBtn("开启次元斩: 关", 24, 24, Color3.fromRGB(80, 80, 100))
 
-local protectBtn = createBtn("🎯 短按保护/长按列表", 56, 20, Color3.fromRGB(200, 150, 50))
-protectBtn.Size = UDim2.new(0.48, -15, 0, 20)
+local protectBtn = createBtn("🎯 短按保护/长按列表", 52, 18, Color3.fromRGB(200, 150, 50))
+protectBtn.Size = UDim2.new(0.48, -15, 0, 18)
 
-local addSameTypeBtn = createBtn("🔍 同类添加/长按管理", 56, 20, Color3.fromRGB(100, 150, 200))
-addSameTypeBtn.Size = UDim2.new(0.48, -15, 0, 20)
-addSameTypeBtn.Position = UDim2.new(0.52, 5, 0, 56)
+local addSameTypeBtn = createBtn("🔍 同类添加/长按管理", 52, 18, Color3.fromRGB(100, 150, 200))
+addSameTypeBtn.Size = UDim2.new(0.48, -15, 0, 18)
+addSameTypeBtn.Position = UDim2.new(0.52, 5, 0, 52)
 
-local returnToggleBtn = createBtn("自动回传: 关", 80, 20, Color3.fromRGB(80, 80, 100))
-returnToggleBtn.Size = UDim2.new(0.48, -15, 0, 20)
-returnToggleBtn.Position = UDim2.new(0, 10, 0, 80)
+local returnToggleBtn = createBtn("自动回传: 关", 74, 18, Color3.fromRGB(80, 80, 100))
+returnToggleBtn.Size = UDim2.new(0.48, -15, 0, 18)
+returnToggleBtn.Position = UDim2.new(0, 10, 0, 74)
 
-local manualReturnBtn = createBtn("🔄 手动回传", 80, 20, Color3.fromRGB(50, 150, 150))
-manualReturnBtn.Size = UDim2.new(0.48, -15, 0, 20)
-manualReturnBtn.Position = UDim2.new(0.52, 5, 0, 80)
+local manualReturnBtn = createBtn("🔄 手动回传", 74, 18, Color3.fromRGB(50, 150, 150))
+manualReturnBtn.Size = UDim2.new(0.48, -15, 0, 18)
+manualReturnBtn.Position = UDim2.new(0.52, 5, 0, 74)
 
-local recordBtn = createBtn("📌 记录点", 104, 20, Color3.fromRGB(70, 130, 180))
-recordBtn.Size = UDim2.new(0.48, -15, 0, 20)
-recordBtn.Position = UDim2.new(0, 10, 0, 104)
+local recordBtn = createBtn("📌 记录点", 96, 18, Color3.fromRGB(70, 130, 180))
+recordBtn.Size = UDim2.new(0.48, -15, 0, 18)
+recordBtn.Position = UDim2.new(0, 10, 0, 96)
 
-local clearCacheBtn = createBtn("🧹 清理缓存", 104, 20, Color3.fromRGB(150, 80, 80))
-clearCacheBtn.Size = UDim2.new(0.48, -15, 0, 20)
-clearCacheBtn.Position = UDim2.new(0.52, 5, 0, 104)
+local clearCacheBtn = createBtn("🧹 清理缓存", 96, 18, Color3.fromRGB(150, 80, 80))
+clearCacheBtn.Size = UDim2.new(0.48, -15, 0, 18)
+clearCacheBtn.Position = UDim2.new(0.52, 5, 0, 96)
 
 local paramFrame = Instance.new("Frame")
-paramFrame.Size = UDim2.new(1, -20, 0, 128)
-paramFrame.Position = UDim2.new(0, 10, 0, 128)
+paramFrame.Size = UDim2.new(1, -20, 0, 118) 
+paramFrame.Position = UDim2.new(0, 10, 0, 118)
 paramFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
 paramFrame.Parent = mainFrame
 local pfc = Instance.new("UICorner"); pfc.CornerRadius = UDim.new(0, 5); pfc.Parent = paramFrame
 
 local function createParam(label, default, x, y)
     local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(0, 30, 0, 18); lbl.Position = UDim2.new(0, x, 0, y)
+    lbl.Size = UDim2.new(0, 30, 0, 16); lbl.Position = UDim2.new(0, x, 0, y)
     lbl.BackgroundTransparency = 1; lbl.Text = label; lbl.TextColor3 = Color3.fromRGB(200, 200, 220)
     lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10; lbl.Parent = paramFrame
     
     local box = Instance.new("TextBox")
-    box.Size = UDim2.new(0, 35, 0, 18); box.Position = UDim2.new(0, x + 28, 0, y)
+    box.Size = UDim2.new(0, 35, 0, 16); box.Position = UDim2.new(0, x + 28, 0, y)
     box.BackgroundColor3 = Color3.fromRGB(50, 50, 60); box.Text = tostring(default)
     box.TextColor3 = Color3.new(1, 1, 1); box.Font = Enum.Font.Code; box.TextSize = 10
     box.ClearTextOnFocus = false; box.Parent = paramFrame
@@ -257,30 +272,36 @@ local function createParam(label, default, x, y)
     return box
 end
 
-local tickBox = createParam("停留", CONFIG.tickRate, 5, 5)
-local offXBox = createParam("X:", CONFIG.offsetX, 115, 5)
-local offYBox = createParam("Y:", CONFIG.offsetY, 5, 26)
-local offZBox = createParam("Z:", CONFIG.offsetZ, 115, 26)
-local distBox = createParam("距离", CONFIG.maxDistance, 5, 47)
+local tickBox = createParam("停留", CONFIG.tickRate, 5, 4)
+local offXBox = createParam("X:", CONFIG.offsetX, 115, 4)
+local offYBox = createParam("Y:", CONFIG.offsetY, 5, 22)
+local offZBox = createParam("Z:", CONFIG.offsetZ, 115, 22)
+local distBox = createParam("距离", CONFIG.maxDistance, 5, 40)
 
-local resetParamBtn = createBtn("重置参数", 65, 18, Color3.fromRGB(150, 100, 50), paramFrame)
+local resetParamBtn = createBtn("重置参数", 55, 18, Color3.fromRGB(150, 100, 50), paramFrame)
 resetParamBtn.Size = UDim2.new(0.3, -10, 0, 20)
+resetParamBtn.Position = UDim2.new(0, 5, 0, 55)
 
-local freezeBtn = createBtn("防坠XYZ: 关", 65, 18, Color3.fromRGB(80, 80, 100), paramFrame)
+local freezeBtn = createBtn("防坠XYZ: 关", 55, 18, Color3.fromRGB(80, 80, 100), paramFrame)
 freezeBtn.Size = UDim2.new(0.32, -10, 0, 20)
-freezeBtn.Position = UDim2.new(0.32, 5, 0, 65)
+freezeBtn.Position = UDim2.new(0.32, 5, 0, 55)
 
-local scanModeBtn = createBtn("扫描: 全图", 65, 18, Color3.fromRGB(100, 150, 100), paramFrame)
+local scanModeBtn = createBtn("扫描: 全图", 55, 18, Color3.fromRGB(100, 150, 100), paramFrame)
 scanModeBtn.Size = UDim2.new(0.34, -10, 0, 20)
-scanModeBtn.Position = UDim2.new(0.66, 0, 0, 65)
+scanModeBtn.Position = UDim2.new(0.66, 0, 0, 55)
 
-local oneShotBtn = createBtn("📸 扫一次屏幕", 93, 18, Color3.fromRGB(200, 100, 100), paramFrame)
-oneShotBtn.Size = UDim2.new(1, -10, 0, 22)
-oneShotBtn.Position = UDim2.new(0, 5, 0, 95)
+-- 【排版优化】两按钮横排
+local oneShotBtn = createBtn("📸 扫一次屏幕", 82, 18, Color3.fromRGB(200, 100, 100), paramFrame)
+oneShotBtn.Size = UDim2.new(0.48, -5, 0, 24)
+oneShotBtn.Position = UDim2.new(0, 5, 0, 82)
+
+local autoFaceBtn = createBtn("📷 相机面朝: 关", 82, 18, Color3.fromRGB(100, 150, 200), paramFrame)
+autoFaceBtn.Size = UDim2.new(0.48, -5, 0, 24)
+autoFaceBtn.Position = UDim2.new(0.5, 5, 0, 82)
 
 local statusText = Instance.new("TextLabel")
-statusText.Size = UDim2.new(1, -20, 0, 20)
-statusText.Position = UDim2.new(0, 10, 0, 260)
+statusText.Size = UDim2.new(1, -20, 0, 16)
+statusText.Position = UDim2.new(0, 10, 0, 242)
 statusText.BackgroundTransparency = 1
 statusText.Text = "状态: 等待操作..."
 statusText.TextColor3 = Color3.fromRGB(150, 255, 150)
@@ -288,7 +309,32 @@ statusText.Font = Enum.Font.Code; statusText.TextSize = 10
 statusText.TextXAlignment = Enum.TextXAlignment.Left; statusText.TextWrapped = true
 statusText.Parent = mainFrame
 
-local exitBtn = createBtn("❌ 停止并清理退出", 295, 24, Color3.fromRGB(180, 50, 50))
+-- 准星识别圈（只在准星目标模式下显示）
+local spotRing = Instance.new("Frame")
+spotRing.Name = "SpotRing"
+spotRing.AnchorPoint = Vector2.new(0.5, 0.5)
+spotRing.Position = UDim2.new(0.5, 0, 0.5, 0)
+spotRing.Size = UDim2.fromOffset(CONFIG.spotRadius * 2, CONFIG.spotRadius * 2)
+spotRing.BackgroundTransparency = 1
+spotRing.BorderSizePixel = 0
+spotRing.Visible = false
+spotRing.ZIndex = 50
+spotRing.Parent = screenGui
+local ringCorner = Instance.new("UICorner")
+ringCorner.CornerRadius = UDim.new(1, 0)
+ringCorner.Parent = spotRing
+local ringStroke = Instance.new("UIStroke")
+ringStroke.Color = Color3.fromRGB(255, 255, 255)
+ringStroke.Thickness = 2
+ringStroke.Transparency = 0.25
+ringStroke.Parent = spotRing
+
+local function updateSpotRing()
+    spotRing.Size = UDim2.fromOffset(CONFIG.spotRadius * 2, CONFIG.spotRadius * 2)
+    spotRing.Visible = (CONFIG.targetMode == "crosshair") and autoFaceEnabled
+end
+
+local exitBtn = createBtn("❌ 停止并清理退出", 265, 24, Color3.fromRGB(180, 50, 50))
 
 -- 小悬浮窗
 local miniFrame = Instance.new("Frame")
@@ -392,13 +438,26 @@ local function updateStatus(text, isGood)
     end
 end
 
+-- 【静默更新机制】仅在失去焦点时更新参数，保证输入法不闪退
 local function updateParams()
-    CONFIG.tickRate = tonumber(tickBox.Text) or 0.2
-    CONFIG.offsetX = tonumber(offXBox.Text) or 0
-    CONFIG.offsetY = tonumber(offYBox.Text) or 8
-    CONFIG.offsetZ = tonumber(offZBox.Text) or 0
-    CONFIG.maxDistance = tonumber(distBox.Text) or 99999
-    if CONFIG.maxDistance <= 0 then CONFIG.maxDistance = 99999 end
+    local tr = tonumber(tickBox.Text)
+    if tr then CONFIG.tickRate = tr end
+    
+    local ox = tonumber(offXBox.Text)
+    if ox then CONFIG.offsetX = ox end
+    
+    local oy = tonumber(offYBox.Text)
+    if oy then CONFIG.offsetY = oy end
+    
+    local oz = tonumber(offZBox.Text)
+    if oz then CONFIG.offsetZ = oz end
+    
+    local md = tonumber(distBox.Text)
+    if md and md > 0 then 
+        CONFIG.maxDistance = md 
+    else
+        distBox.Text = tostring(CONFIG.maxDistance) 
+    end
 end
 tickBox.FocusLost:Connect(updateParams)
 offXBox.FocusLost:Connect(updateParams)
@@ -422,6 +481,44 @@ freezeBtn.MouseButton1Click:Connect(function()
     end
 end)
 
+-- 【自动面朝】短按开关，长按打开瞄准设置
+local afPressTime = 0
+local afLongPress = false
+local afPressInput = nil
+
+autoFaceBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        afPressTime = tick()
+        afLongPress = false
+        afPressInput = input
+        task.spawn(function()
+            task.wait(0.5)
+            if not afLongPress and afPressInput == input then
+                afLongPress = true
+                if openAimWindow then openAimWindow() end
+            end
+        end)
+    end
+end)
+
+autoFaceBtn.InputEnded:Connect(function(input)
+    if input ~= afPressInput then return end
+    afPressInput = nil
+    if afLongPress then return end
+    if tick() - afPressTime > 0.5 then return end
+
+    autoFaceEnabled = not autoFaceEnabled
+    if autoFaceEnabled then
+        autoFaceBtn.Text = "📷 相机面朝: 开"
+        autoFaceBtn.BackgroundColor3 = Color3.fromRGB(60, 160, 90)
+    else
+        autoFaceBtn.Text = "📷 相机面朝: 关"
+        autoFaceBtn.BackgroundColor3 = Color3.fromRGB(100, 150, 200)
+        currentFaceTarget = nil
+    end
+    updateSpotRing()
+end)
+
 scanModeBtn.MouseButton1Click:Connect(function()
     if CONFIG.scanMode == "global" then
         CONFIG.scanMode = "screen"
@@ -441,24 +538,104 @@ local function getMobSignature(model)
     return "Name_" .. baseName
 end
 
--- 【核心修复1】严苛的存活判定，拦截尸体、透明和死亡状态
+-- ========== 【尸体淡化检测】==========
+-- 本游戏的僵尸死后不改名、Humanoid 与血条也可能保留，而是把部件一点点变透明。
+-- 判据：记住这只怪“见过的最清晰透明度”，一旦明显变糊（且持续）即判为正在消失的尸体。
+local fadeBase = setmetatable({}, {__mode = "k"})
+
+local FADE_DELTA = 0.15   -- 相对历史最清晰状态变糊多少
+local FADE_MIN = 0.35     -- 当前最不透明的部件也已半透明
+local FADE_HOLD = 0.25    -- 持续多久才确认（过滤受击一闪而过）
+
+local function minPartTransparency(model)
+    local minT, count = nil, 0
+    for _, d in ipairs(model:GetChildren()) do
+        if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+            count = count + 1
+            if minT == nil or d.Transparency < minT then minT = d.Transparency end
+        end
+    end
+    if minT == nil then
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+                count = count + 1
+                if minT == nil or d.Transparency < minT then minT = d.Transparency end
+            end
+        end
+    end
+    return minT, count
+end
+
+local function checkFade(model)
+    local now = tick()
+    local rec = fadeBase[model]
+    if rec and (now - (rec.t or 0)) < 0.1 then return false end   -- 限频，每只怪最多 10 次/秒
+
+    local minT, count = minPartTransparency(model)
+    if not minT then return true end                              -- 部件全没了
+
+    if not rec then
+        fadeBase[model] = {min = minT, count = count, since = nil, t = now}
+        return false
+    end
+
+    rec.t = now
+    if minT < rec.min then rec.min = minT end                     -- 只记录“最清晰”的那一刻
+
+    if count < rec.count and minT >= FADE_MIN then return true end -- 部件被逐个销毁
+    if minT >= 0.85 and rec.min < 0.35 then return true end        -- 曾经很清晰，现在快看不见了
+
+    if minT >= rec.min + FADE_DELTA and minT >= FADE_MIN then
+        if not rec.since then rec.since = tick() end
+        if tick() - rec.since >= FADE_HOLD then return true end
+    else
+        rec.since = nil
+    end
+    return false
+end
+
 local function isMobAlive(model)
     if not model or not model.Parent then return false end
     if model == player.Character then return false end
-    
-    -- 拦截名字和文件夹里的死亡特征
+    if deadMobs[model] then return false end
+    if checkFade(model) then
+        deadMobs[model] = true
+        return false
+    end
+
     local parentName = string.lower(model.Parent.Name)
     if parentName:find("debris") or parentName:find("corpse") or parentName:find("trash") then return false end
     local lowerName = string.lower(model.Name)
     if lowerName:find("dead") or lowerName:find("corpse") or lowerName:find("dying") then return false end
 
-    -- 严格判定 Humanoid (如果有的话)
-    local humanoid = model:FindFirstChildOfClass("Humanoid")
-    if humanoid then
-        if humanoid.Health <= 0 then return false end
+    -- 属性 / 标签死亡信号
+    if model:GetAttribute("Dead") == true or model:GetAttribute("IsDead") == true then
+        deadMobs[model] = true
+        return false
     end
-    
-    -- 透明度与实体判定 (解决慢慢淡出、卡半空问题)
+    if model:GetAttribute("Alive") == false then
+        deadMobs[model] = true
+        return false
+    end
+    if CollectionService:HasTag(model, "Dead") or CollectionService:HasTag(model, "Corpse") then
+        deadMobs[model] = true
+        return false
+    end
+
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health <= 0 then
+        deadMobs[model] = true
+        return false
+    end
+
+    -- 血条记忆：见过一次就记下，之后消失即判死
+    if model:FindFirstChild("HealthBar") then
+        seenHealthBar[model] = true
+    elseif seenHealthBar[model] then
+        deadMobs[model] = true
+        return false
+    end
+
     local hasBasePart = false
     local hasVisiblePart = false
     for _, child in ipairs(model:GetDescendants()) do
@@ -470,41 +647,61 @@ local function isMobAlive(model)
             end
         end
     end
-    
+
     if not hasBasePart or not hasVisiblePart then
         return false
     end
 
-    -- 自主学习特征拦截
-    local sig = getMobSignature(model)
-    local learnedRule = MobFingerprints[sig]
-    if learnedRule then
-        if learnedRule == "NoHitbox" then
-            if not CollectionService:HasTag(model, "Hitbox") then return false end
-        elseif learnedRule == "NoHealthBar" then
-            if not model:FindFirstChild("HealthBar") then return false end
-        elseif learnedRule == "NoDress" then
-            if not model:FindFirstChild("Dress") then return false end
-        elseif learnedRule == "NoRootPart" then
-            if not model:FindFirstChild("HumanoidRootPart") then return false end
-        end
-    end
-
+    -- [修复] 已取消"按名字签名一票否决"：一次误判会让整类怪永久扫不到
     return true
 end
 
+-- [修复] 只记录这一只怪，不再写全局 MobFingerprints（旧逻辑会把整类怪永久判死）
 local function learnDeathPattern(model)
-    local sig = getMobSignature(model)
-    if MobFingerprints[sig] then return end
-    if not CollectionService:HasTag(model, "Hitbox") then
-        MobFingerprints[sig] = "NoHitbox"
-    elseif not model:FindFirstChild("HealthBar") then
-        MobFingerprints[sig] = "NoHealthBar"
-    elseif not model:FindFirstChild("Dress") then
-        MobFingerprints[sig] = "NoDress"
-    elseif not model:FindFirstChild("HumanoidRootPart") then
-        MobFingerprints[sig] = "NoRootPart"
+    if model then deadMobs[model] = true end
+end
+
+-- [修复] 强证据死亡判定：只有明确死亡信号才允许记死
+local function isMobDeadStrong(model)
+    if not model or not model.Parent then return true end
+    if model:GetAttribute("Dead") == true or model:GetAttribute("IsDead") == true or model:GetAttribute("Alive") == false then return true end
+    if CollectionService:HasTag(model, "Dead") or CollectionService:HasTag(model, "Corpse") then return true end
+    local h = model:FindFirstChildOfClass("Humanoid")
+    if h and h.Health <= 0 then return true end
+    local ln = string.lower(model.Name)
+    if ln:find("dead") or ln:find("corpse") or ln:find("dying") then return true end
+    local pn = string.lower(model.Parent.Name)
+    if pn:find("debris") or pn:find("corpse") or pn:find("trash") then return true end
+    return false
+end
+
+-- [修复] 相机专用只读存活判定：绝不写 deadMobs；透明判定排除 HumanoidRootPart
+local function isModelAliveRO(model)
+    if not model or not model.Parent then return false end
+    if model == player.Character then return false end
+    if deadMobs[model] then return false end
+    if isMobDeadStrong(model) then return false end
+    if checkFade(model) then
+        deadMobs[model] = true
+        return false
     end
+
+    local hasVisible = false
+    for _, d in ipairs(model:GetChildren()) do
+        if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" and d.Transparency < 0.85 then
+            hasVisible = true
+            break
+        end
+    end
+    if not hasVisible then
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" and d.Transparency < 0.85 then
+                hasVisible = true
+                break
+            end
+        end
+    end
+    return hasVisible
 end
 
 local function getMainPart(model)
@@ -515,6 +712,119 @@ local function getMainPart(model)
         or model:FindFirstChild("LowerTorso")
         or model.PrimaryPart 
         or model:FindFirstChildWhichIsA("BasePart")
+end
+
+-- 轻量存活判定（换目标扫描用，不做全 GetDescendants）
+local function isMobAliveFast(model)
+    if not model or not model.Parent then return false end
+    if model == player.Character then return false end
+    if deadMobs[model] then return false end
+
+    local parentName = string.lower(model.Parent.Name)
+    if parentName:find("debris") or parentName:find("corpse") or parentName:find("trash") then return false end
+    local lowerName = string.lower(model.Name)
+    if lowerName:find("dead") or lowerName:find("corpse") or lowerName:find("dying") then return false end
+
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health <= 0 then
+        deadMobs[model] = true
+        return false
+    end
+
+    local mainPart = getMainPart(model)
+    if not mainPart then
+        deadMobs[model] = true
+        return false
+    end
+    if mainPart.Transparency >= 0.85 then
+        deadMobs[model] = true
+        return false
+    end
+
+    if seenHealthBar[model] and not model:FindFirstChild("HealthBar") then
+        deadMobs[model] = true
+        return false
+    end
+
+    local sig = getMobSignature(model)
+    local rule = MobFingerprints[sig]
+    if rule == "NoHitbox" and not CollectionService:HasTag(model, "Hitbox") then return false end
+    if rule == "NoHealthBar" and not model:FindFirstChild("HealthBar") then return false end
+    if rule == "NoDress" and not model:FindFirstChild("Dress") then return false end
+    if rule == "NoRootPart" and not model:FindFirstChild("HumanoidRootPart") then return false end
+
+    return true
+end
+
+-- ========== 瞄准部位解析 ==========
+local AIM_HEAD_NAMES = {"Head", "head", "HEAD", "Bip01 Head", "Bip001 Head", "Neck", "Skull"}
+local AIM_CHEST_NAMES = {"UpperTorso", "Torso", "Chest", "Body", "Spine", "Bip01 Spine1", "Bip001 Spine1", "HumanoidRootPart"}
+
+local function findPartByName(model, names)
+    for _, nm in ipairs(names) do
+        local p = model:FindFirstChild(nm, true)
+        if p and p:IsA("BasePart") then return p end
+    end
+    local lowerMap = {}
+    for _, nm in ipairs(names) do lowerMap[string.lower(nm)] = true end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and lowerMap[string.lower(d.Name)] then return d end
+    end
+    return nil
+end
+
+local function getSortedParts(model)
+    local list = {}
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and d.Transparency < 0.85 then
+            table.insert(list, d)
+        end
+    end
+    table.sort(list, function(a, b) return a.Position.Y > b.Position.Y end)
+    return list
+end
+
+-- 取瞄准用的具体部位（按模式解析，逐个怪缓存部位引用）
+local function getAimPart(model, fallbackPart)
+    if not model or not model.Parent then return fallbackPart end
+    local key = aimMode .. "|" .. tostring(aimPartName)
+    local c = aimPointCache[model]
+    if c and c.key == key and c.part and c.part.Parent then
+        return c.part
+    end
+
+    local part = nil
+    if aimMode == "head" then
+        part = findPartByName(model, AIM_HEAD_NAMES)
+    elseif aimMode == "chest" then
+        part = findPartByName(model, AIM_CHEST_NAMES)
+    elseif aimMode == "nearest" then
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local ref = hrp and hrp.Position or (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position)
+        if ref then
+            local bestD = math.huge
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("BasePart") and d.Transparency < 0.85 then
+                    local dist = (d.Position - ref).Magnitude
+                    if dist < bestD then bestD = dist; part = d end
+                end
+            end
+        end
+    elseif aimMode == "part" and aimPartName then
+        part = findPartByName(model, {aimPartName})
+    end
+
+    if not part then part = getMainPart(model) end
+    if not part then part = fallbackPart end
+
+    aimPointCache[model] = {key = key, part = part}
+    return part
+end
+
+local function getAimPoint(model, fallbackPart)
+    local p = getAimPart(model, fallbackPart)
+    return p and p.Position or nil
 end
 
 local function isValidDistance(myPos, targetPos)
@@ -597,6 +907,255 @@ local function getMobUnderCrosshair()
     return bestMob
 end
 
+-- ========== 瞄准设置窗口（长按 相机面朝 按钮） ==========
+openAimWindow = function()
+    local dlg = Instance.new("ScreenGui")
+    dlg.Name = "AimWindow"
+    dlg.DisplayOrder = 1003
+    dlg.Parent = _guiParent
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(0, 262, 0, 352)
+    bg.Position = UDim2.new(0.5, -131, 0.5, -176)
+    bg.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+    bg.Parent = dlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
+    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(100, 200, 255); bs.Parent = bg
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 0, 20)
+    title.Position = UDim2.new(0, 10, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "🎯 瞄准与相机目标"
+    title.TextColor3 = Color3.fromRGB(200, 230, 255)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = bg
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 22, 0, 22)
+    closeBtn.Position = UDim2.new(1, -28, 0, 4)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Parent = bg
+    local clc = Instance.new("UICorner"); clc.CornerRadius = UDim.new(0, 4); clc.Parent = closeBtn
+    closeBtn.MouseButton1Click:Connect(function() dlg:Destroy() end)
+
+    local function mkBtn(text, x, y, active, onClick)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.5, -10, 0, 22)
+        b.Position = UDim2.new(x, 6, 0, y)
+        if active then
+            b.BackgroundColor3 = Color3.fromRGB(60, 160, 90)
+        else
+            b.BackgroundColor3 = Color3.fromRGB(55, 58, 70)
+        end
+        b.Text = text; b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold; b.TextSize = 10
+        b.Parent = bg
+        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = b
+        b.MouseButton1Click:Connect(onClick)
+        return b
+    end
+
+    -- 瞄准部位
+    mkBtn("主部位", 0, 28, aimMode == "auto", function()
+        aimMode = "auto"; aimPartName = nil
+        aimPointCache = setmetatable({}, {__mode = "k"})
+        CONFIG.aimMode = aimMode; CONFIG.aimPartName = nil
+        updateSpotRing(); dlg:Destroy()
+        updateStatus("状态: 瞄准 = 主部位")
+    end)
+    mkBtn("头部", 0.5, 28, aimMode == "head", function()
+        aimMode = "head"; aimPartName = nil
+        aimPointCache = setmetatable({}, {__mode = "k"})
+        CONFIG.aimMode = aimMode; CONFIG.aimPartName = nil
+        updateSpotRing(); dlg:Destroy()
+        updateStatus("状态: 瞄准 = 头部")
+    end)
+    mkBtn("胸部", 0, 53, aimMode == "chest", function()
+        aimMode = "chest"; aimPartName = nil
+        aimPointCache = setmetatable({}, {__mode = "k"})
+        CONFIG.aimMode = aimMode; CONFIG.aimPartName = nil
+        updateSpotRing(); dlg:Destroy()
+        updateStatus("状态: 瞄准 = 胸部")
+    end)
+    mkBtn("最近部位", 0.5, 53, aimMode == "nearest", function()
+        aimMode = "nearest"; aimPartName = nil
+        aimPointCache = setmetatable({}, {__mode = "k"})
+        CONFIG.aimMode = aimMode; CONFIG.aimPartName = nil
+        updateSpotRing(); dlg:Destroy()
+        updateStatus("状态: 瞄准 = 最近部位")
+    end)
+
+    -- 目标选择（相机锁谁）
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -20, 0, 12)
+    tLbl.Position = UDim2.new(0, 10, 0, 80)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Text = "相机目标"
+    tLbl.TextColor3 = Color3.fromRGB(180, 190, 210)
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 9
+    tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.Parent = bg
+
+    mkBtn("全图最近", 0, 94, CONFIG.targetMode == "nearest", function()
+        CONFIG.targetMode = "nearest"
+        updateSpotRing(); dlg:Destroy()
+        updateStatus("状态: 相机目标 = 全图最近")
+    end)
+    mkBtn("准星最近", 0.5, 94, CONFIG.targetMode == "crosshair", function()
+        CONFIG.targetMode = "crosshair"
+        updateSpotRing(); dlg:Destroy()
+        updateStatus("状态: 相机目标 = 准星最近")
+    end)
+
+    -- 准星识别范围
+    local rLbl = Instance.new("TextLabel")
+    rLbl.Size = UDim2.new(0, 70, 0, 18)
+    rLbl.Position = UDim2.new(0, 10, 0, 121)
+    rLbl.BackgroundTransparency = 1
+    rLbl.Text = "范围(px)"
+    rLbl.TextColor3 = Color3.fromRGB(180, 190, 210)
+    rLbl.Font = Enum.Font.GothamBold
+    rLbl.TextSize = 9
+    rLbl.TextXAlignment = Enum.TextXAlignment.Left
+    rLbl.Parent = bg
+
+    local rBox = Instance.new("TextBox")
+    rBox.Size = UDim2.new(0, 60, 0, 20)
+    rBox.Position = UDim2.new(0, 78, 0, 120)
+    rBox.BackgroundColor3 = Color3.fromRGB(55, 58, 70)
+    rBox.Text = tostring(CONFIG.spotRadius)
+    rBox.TextColor3 = Color3.new(1, 1, 1)
+    rBox.Font = Enum.Font.Code
+    rBox.TextSize = 10
+    rBox.ClearTextOnFocus = false
+    rBox.Parent = bg
+    local rbc = Instance.new("UICorner"); rbc.CornerRadius = UDim.new(0, 4); rbc.Parent = rBox
+    rBox.FocusLost:Connect(function()
+        local v = tonumber(rBox.Text) or 180
+        if v < 40 then v = 40 end
+        if v > 800 then v = 800 end
+        CONFIG.spotRadius = v
+        rBox.Text = tostring(v)
+        updateSpotRing()
+    end)
+
+    local rTip = Instance.new("TextLabel")
+    rTip.Size = UDim2.new(0, 110, 0, 20)
+    rTip.Position = UDim2.new(1, -120, 0, 120)
+    rTip.BackgroundTransparency = 1
+    rTip.Text = "白圈=识别范围"
+    rTip.TextColor3 = Color3.fromRGB(150, 160, 180)
+    rTip.Font = Enum.Font.Gotham
+    rTip.TextSize = 9
+    rTip.TextXAlignment = Enum.TextXAlignment.Right
+    rTip.Parent = bg
+
+    local listTitle = Instance.new("TextLabel")
+    listTitle.Size = UDim2.new(1, -20, 0, 12)
+    listTitle.Position = UDim2.new(0, 10, 0, 146)
+    listTitle.BackgroundTransparency = 1
+    listTitle.Text = "这只怪的全部部件（点一下即瞄准它）:"
+    listTitle.TextColor3 = Color3.fromRGB(180, 190, 210)
+    listTitle.Font = Enum.Font.Gotham
+    listTitle.TextSize = 9
+    listTitle.TextXAlignment = Enum.TextXAlignment.Left
+    listTitle.Parent = bg
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -20, 0, 190)
+    scroll.Position = UDim2.new(0, 10, 0, 160)
+    scroll.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = bg
+    local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 5); sc.Parent = scroll
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 3); layout.Parent = scroll
+
+    local mob = getMobUnderCrosshair()
+    if not mob then
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+        local minD = math.huge
+        if hrp then
+            for _, obj in ipairs(container:GetChildren()) do
+                if obj:IsA("Model") and obj ~= char and isMobAlive(obj) then
+                    local mp = getMainPart(obj)
+                    if mp then
+                        local d = (mp.Position - hrp.Position).Magnitude
+                        if d < minD then minD = d; mob = obj end
+                    end
+                end
+            end
+        end
+    end
+
+    if not mob then
+        local tip = Instance.new("TextLabel")
+        tip.Size = UDim2.new(1, -10, 0, 34)
+        tip.Position = UDim2.new(0, 5, 0, 8)
+        tip.BackgroundTransparency = 1
+        tip.Text = "附近没有活着的怪，先靠近一只再打开"
+        tip.TextColor3 = Color3.fromRGB(255, 150, 150)
+        tip.Font = Enum.Font.Gotham
+        tip.TextSize = 10
+        tip.TextWrapped = true
+        tip.TextXAlignment = Enum.TextXAlignment.Left
+        tip.Parent = scroll
+        return
+    end
+
+    local baseY = mob:GetPivot().Position.Y
+    local parts = getSortedParts(mob)
+    local shown = 0
+    for _, p in ipairs(parts) do
+        shown = shown + 1
+        local row = Instance.new("TextButton")
+        row.Size = UDim2.new(1, -4, 0, 22)
+        if aimMode == "part" and aimPartName == p.Name then
+            row.BackgroundColor3 = Color3.fromRGB(60, 160, 90)
+        else
+            row.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+        end
+        row.Text = string.format("%s   Y%+.1f  %.0fpx", tostring(p.Name), p.Position.Y - baseY, (p.Position - mob:GetPivot().Position).Magnitude)
+        row.TextColor3 = Color3.fromRGB(210, 225, 240)
+        row.Font = Enum.Font.Code; row.TextSize = 9
+        row.TextXAlignment = Enum.TextXAlignment.Left
+        row.Parent = scroll
+        local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 3); rc.Parent = row
+        row.MouseButton1Click:Connect(function()
+            aimMode = "part"
+            aimPartName = p.Name
+            CONFIG.aimMode = aimMode
+            CONFIG.aimPartName = aimPartName
+            aimPointCache = setmetatable({}, {__mode = "k"})
+            dlg:Destroy()
+            updateStatus("状态: 瞄准部件 = " .. tostring(p.Name))
+        end)
+    end
+
+    if shown == 0 then
+        local tip = Instance.new("TextLabel")
+        tip.Size = UDim2.new(1, -10, 0, 24)
+        tip.Position = UDim2.new(0, 5, 0, 8)
+        tip.BackgroundTransparency = 1
+        tip.Text = "这只怪没有可见 BasePart"
+        tip.TextColor3 = Color3.fromRGB(255, 150, 150)
+        tip.Font = Enum.Font.Gotham
+        tip.TextSize = 10
+        tip.Parent = scroll
+    end
+end
+
 -- ========== 管理界面 UI ==========
 local function openManageWindow()
     local manageDlg = Instance.new("ScreenGui")
@@ -606,7 +1165,7 @@ local function openManageWindow()
 
     local bg = Instance.new("Frame")
     bg.Size = UDim2.new(0, 280, 0, 320)
-    bg.Position = UDim2.new(0.5, -140, 0.5, -180)
+    bg.Position = UDim2.new(0.5, -140, 0.5, -160)
     bg.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
     bg.Parent = manageDlg
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
@@ -670,7 +1229,6 @@ local function openManageWindow()
             nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
             nameLbl.Parent = row
 
-            -- 备注按钮
             local noteBtn = Instance.new("TextButton")
             noteBtn.Size = UDim2.new(0, 35, 0, 20)
             noteBtn.Position = UDim2.new(1, -80, 0, 5)
@@ -687,7 +1245,6 @@ local function openManageWindow()
                 end)
             end)
 
-            -- 删除按钮
             local delBtn = Instance.new("TextButton")
             delBtn.Size = UDim2.new(0, 35, 0, 20)
             delBtn.Position = UDim2.new(1, -40, 0, 5)
@@ -725,7 +1282,6 @@ local function openManageWindow()
     end)
 end
 
--- 【新增】保护列表管理界面 UI (支持备注)
 local function openProtectManageWindow()
     local manageDlg = Instance.new("ScreenGui")
     manageDlg.Name = "ProtectManageWindow"
@@ -734,7 +1290,7 @@ local function openProtectManageWindow()
 
     local bg = Instance.new("Frame")
     bg.Size = UDim2.new(0, 280, 0, 320)
-    bg.Position = UDim2.new(0.5, -140, 0.5, -180)
+    bg.Position = UDim2.new(0.5, -140, 0.5, -160)
     bg.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
     bg.Parent = manageDlg
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
@@ -800,7 +1356,6 @@ local function openProtectManageWindow()
                 nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
                 nameLbl.Parent = row
 
-                -- 【新增】备注按钮
                 local noteBtn = Instance.new("TextButton")
                 noteBtn.Size = UDim2.new(0, 35, 0, 20)
                 noteBtn.Position = UDim2.new(1, -85, 0, 5)
@@ -817,7 +1372,6 @@ local function openProtectManageWindow()
                     end)
                 end)
 
-                -- 取消保护按钮
                 local delBtn = Instance.new("TextButton")
                 delBtn.Size = UDim2.new(0, 45, 0, 20)
                 delBtn.Position = UDim2.new(1, -45, 0, 5)
@@ -974,6 +1528,9 @@ end)
 
 clearCacheBtn.MouseButton1Click:Connect(function()
     MobFingerprints = {}
+    deadMobs = setmetatable({}, {__mode = "k"})
+    seenHealthBar = setmetatable({}, {__mode = "k"})
+    fadeBase = setmetatable({}, {__mode = "k"})
     updateStatus("状态: 缓存及学习特征已清理")
     clearCacheBtn.Text = "已清理!"
     task.delay(1, function() if clearCacheBtn.Parent then clearCacheBtn.Text = "🧹 清理缓存" end end)
@@ -1150,15 +1707,8 @@ function startTeleportAttack()
     end
 
     task.spawn(function()
+        local ok, err = pcall(function()
         while isFiring do
-            -- 实时读取界面数值
-            CONFIG.tickRate = tonumber(tickBox.Text) or 0.2
-            CONFIG.offsetX = tonumber(offXBox.Text) or 0
-            CONFIG.offsetY = tonumber(offYBox.Text) or 8
-            CONFIG.offsetZ = tonumber(offZBox.Text) or 0
-            CONFIG.maxDistance = tonumber(distBox.Text) or 99999
-            if CONFIG.maxDistance <= 0 then CONFIG.maxDistance = 99999 end
-
             local char = player.Character
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local tool = char and char:FindFirstChildOfClass("Tool")
@@ -1173,10 +1723,9 @@ function startTeleportAttack()
                 if CONFIG.scanMode == "screen" then
                     for i = #pendingMobs, 1, -1 do
                         local data = pendingMobs[i]
-                        -- 【核心修复】如果在列表中被保护了，或者死了，或者变透明了，立刻剔除
                         if protectedMobs[data.model] or not isMobAlive(data.model) or not data.part or not data.part.Parent or not isValidDistance(hrp.Position, data.part.Position) then
                             table.remove(pendingMobs, i)
-                            currentTeleportCF = nil -- 【修复卡半空】清空坐标
+                            currentTeleportCF = nil 
                         else
                             table.insert(currentTargets, data)
                         end
@@ -1186,7 +1735,7 @@ function startTeleportAttack()
                         isFiring = false
                         mainBtn.Text = "开启次元斩: 关"
                         mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
-                        currentTeleportCF = nil -- 【修复卡半空】
+                        currentTeleportCF = nil 
                         
                         CONFIG.scanMode = "global"
                         scanModeBtn.Text = "扫描: 全图"
@@ -1234,24 +1783,29 @@ function startTeleportAttack()
                         local targetPart = data.part
                         if not targetPart or not targetPart.Parent then continue end
                         if not isValidDistance(hrp.Position, targetPart.Position) then continue end
-                        
-                        -- 【核心修复】再次检查保护状态
                         if protectedMobs[targetMob] then continue end
 
                         local trackStart = tick()
                         while tick() - trackStart < CONFIG.tickRate do
                             if not isFiring or isReturning then break end
                             
-                            -- 循环内部也要双重检查！如果中途被保护或死亡，立刻打断
-                            if protectedMobs[targetMob] or not isMobAlive(targetMob) or not targetPart.Parent then 
-                                learnDeathPattern(targetMob)
-                                currentTeleportCF = nil -- 【修复卡半空】
+                            if protectedMobs[targetMob] or not targetPart.Parent or not isMobAlive(targetMob) then 
+                                if isMobDeadStrong(targetMob) then learnDeathPattern(targetMob) end
+                                currentTeleportCF = nil 
                                 break 
                             end
 
                             local offset = Vector3.new(CONFIG.offsetX, CONFIG.offsetY, CONFIG.offsetZ)
-                            local targetPos = targetPart.Position + offset
-                            local targetCF = CFrame.lookAt(targetPos, targetPart.Position)
+                            local aimPos = getAimPoint(targetMob, targetPart)
+                            if not aimPos then aimPos = targetPart.Position end
+                            local targetPos = aimPos + offset
+                            local targetCF = nil
+                            if (targetPos - aimPos).Magnitude < 0.05 then
+                                targetCF = CFrame.lookAt(targetPos, targetPos + hrp.CFrame.LookVector)
+                            else
+                                targetCF = CFrame.lookAt(targetPos, aimPos)
+                            end
+                            currentFaceTarget = aimPos
                             
                             currentTeleportCF = targetCF
 
@@ -1261,14 +1815,21 @@ function startTeleportAttack()
                                 hrp.RotVelocity = Vector3.zero
                             end)
 
-                            if tool then pcall(function() tool:Activate() end) end
-
                             RunService.Heartbeat:Wait()
                         end
                     end
                 end
             end
             task.wait(0.05)
+        end
+        end)
+        if not ok then
+            isFiring = false
+            currentTeleportCF = nil
+            mainBtn.Text = "开启次元斩: 关"
+            mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+            warn("[次元斩] 攻击循环异常已停止: " .. tostring(err))
+            updateStatus("状态: 循环出错已停止", false)
         end
     end)
 end
@@ -1283,6 +1844,116 @@ RunService.RenderStepped:Connect(function()
             hrp.RotVelocity = Vector3.zero
         end
     end
+end)
+
+-- ========== 相机自动面朝（只改相机朝向，不动角色） ==========
+local CAM_SMOOTH = 1        -- 1 = 完全跟手；改成 0.85 左右会更柔和
+local _afScanNext = 0
+local _afLockedPart = nil
+local _afLockedMob = nil
+
+-- [修复] 候选表每 0.5s 重建一次，0.1s 扫描只在小范围里挑，避免每次都遍历整个 workspace
+local _afCandNext = 0
+local _afCands = {}
+
+local function afRefreshCandidates()
+    local char = player.Character
+    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+    local list = {}
+    for _, obj in ipairs(container:GetChildren()) do
+        if obj:IsA("Model") and obj ~= char and not protectedMobs[obj] and isModelAliveRO(obj) then
+            table.insert(list, obj)
+        end
+    end
+    _afCands = list
+end
+
+-- 选相机要锁的怪：全图最近 / 准星附近最近
+local function afPickTarget(cam)
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil, nil end
+
+    local vp = cam.ViewportSize
+    local cx, cy = vp.X / 2, vp.Y / 2
+    local radius = CONFIG.spotRadius
+    local bestPart, bestMob, bestScore = nil, nil, math.huge
+
+    for _, obj in ipairs(_afCands) do
+        if obj.Parent and not protectedMobs[obj] and isModelAliveRO(obj) then
+            local p = getAimPart(obj, getMainPart(obj))
+            if p then
+                local score = nil
+                if CONFIG.targetMode == "crosshair" then
+                    local sp, onScreen = cam:WorldToViewportPoint(p.Position)
+                    if onScreen and sp.Z > 0 then
+                        local d = math.sqrt((sp.X - cx) ^ 2 + (sp.Y - cy) ^ 2)
+                        if d <= radius then score = d end
+                    end
+                else
+                    score = (p.Position - hrp.Position).Magnitude
+                end
+                if score and score < bestScore then
+                    bestScore = score
+                    bestPart = p
+                    bestMob = obj
+                end
+            end
+        end
+    end
+    return bestPart, bestMob
+end
+
+local function dsCameraFaceBody()
+    updateSpotRing()
+    if not autoFaceEnabled then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    camera = cam
+
+    local aimPos = nil
+    if isFiring and currentFaceTarget then
+        aimPos = currentFaceTarget
+    else
+        local now = tick()
+        if now >= _afScanNext then
+            _afScanNext = now + 0.1
+            if now >= _afCandNext then
+                _afCandNext = now + 0.5
+                afRefreshCandidates()
+            end
+            _afLockedPart, _afLockedMob = afPickTarget(cam)
+        end
+        if _afLockedPart and _afLockedPart.Parent and _afLockedMob and _afLockedMob.Parent and isModelAliveRO(_afLockedMob) then
+            aimPos = _afLockedPart.Position
+        else
+            _afLockedPart = nil
+            _afLockedMob = nil
+        end
+    end
+
+    if aimPos then
+        local camPos = cam.CFrame.Position
+        local targetCF = CFrame.lookAt(camPos, aimPos)
+        if CAM_SMOOTH >= 1 then
+            cam.CFrame = targetCF
+        else
+            cam.CFrame = cam.CFrame:Lerp(targetCF, CAM_SMOOTH)
+        end
+    end
+end
+
+local _afWarned = false
+local function dsCameraFace()
+    local ok, err = pcall(dsCameraFaceBody)
+    if not ok and not _afWarned then
+        _afWarned = true
+        warn("[次元斩] 相机自瞄异常: " .. tostring(err))
+    end
+end
+
+pcall(function()
+    RunService:BindToRenderStep("DS_CameraFace", Enum.RenderPriority.Camera.Value + 1, dsCameraFace)
 end)
 
 mainBtn.MouseButton1Click:Connect(function()
@@ -1308,6 +1979,10 @@ end)
 exitBtn.MouseButton1Click:Connect(function()
     isFiring = false
     isReturning = false
+    autoFaceEnabled = false
+    currentFaceTarget = nil
+    aimPointCache = setmetatable({}, {__mode = "k"})
+    pcall(function() RunService:UnbindFromRenderStep("DS_CameraFace") end)
     currentTeleportCF = nil
     protectedMobs = setmetatable({}, {__mode = "k"})
     protectNotes = {}
@@ -1315,6 +1990,7 @@ exitBtn.MouseButton1Click:Connect(function()
     pendingMobs = {}
     mobNotes = {}
     returnData = nil
+    
     if returnEnabled then doReturn() end
     screenGui:Destroy()
 end)
