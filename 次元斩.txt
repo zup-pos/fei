@@ -1,0 +1,1249 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local _guiParent = gethui and gethui() or game:GetService("CoreGui")
+if _guiParent:FindFirstChild("DimensionalSlashUI") then _guiParent.DimensionalSlashUI:Destroy() end
+
+-- ========== 全局状态与配置 ==========
+local CONFIG = {
+    tickRate = 0.2,      
+    offsetX = 0,
+    offsetY = 8,         
+    offsetZ = 0,
+    maxDistance = 99999, 
+    freezePlayer = false,
+    scanMode = "global"
+}
+
+local isFiring = false
+local returnEnabled = false
+local isReturning = false
+local hasClearedReturned = false 
+local protectedMobs = setmetatable({}, {__mode = "k"})
+local returnData = nil
+local currentTeleportCF = nil
+local pendingMobs = {} 
+local mobNotes = {} -- 用于存储备注
+local VirtualUser = nil
+pcall(function() VirtualUser = game:GetService("VirtualUser") end)
+
+local MobFingerprints = {} 
+
+-- ========== 通用弹窗组件 ==========
+local function showDialog(title, text, callback)
+    local dlg = Instance.new("ScreenGui")
+    dlg.Name = "ConfirmDialog"
+    dlg.DisplayOrder = 1001
+    dlg.Parent = _guiParent
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(0, 200, 0, 110)
+    bg.Position = UDim2.new(0.5, -100, 0.5, -55)
+    bg.BackgroundColor3 = Color3.fromRGB(30, 25, 35)
+    bg.Parent = dlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 6); bc.Parent = bg
+    
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -20, 0, 25)
+    tLbl.Position = UDim2.new(0, 10, 0, 10)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Text = title
+    tLbl.TextColor3 = Color3.fromRGB(255, 200, 200)
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 13
+    tLbl.Parent = bg
+
+    local mText = Instance.new("TextLabel")
+    mText.Size = UDim2.new(1, -20, 0, 35)
+    mText.Position = UDim2.new(0, 10, 0, 35)
+    mText.BackgroundTransparency = 1
+    mText.Text = text
+    mText.TextColor3 = Color3.fromRGB(200, 200, 200)
+    mText.Font = Enum.Font.Gotham
+    mText.TextSize = 12
+    mText.TextWrapped = true
+    mText.Parent = bg
+
+    local yesBtn = Instance.new("TextButton")
+    yesBtn.Size = UDim2.new(0.4, -10, 0, 26)
+    yesBtn.Position = UDim2.new(0.1, 0, 1, -34)
+    yesBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    yesBtn.Text = "确认"
+    yesBtn.TextColor3 = Color3.new(1, 1, 1)
+    yesBtn.Font = Enum.Font.GothamBold
+    yesBtn.Parent = bg
+    local yc = Instance.new("UICorner"); yc.CornerRadius = UDim.new(0, 4); yc.Parent = yesBtn
+
+    local noBtn = Instance.new("TextButton")
+    noBtn.Size = UDim2.new(0.4, -10, 0, 26)
+    noBtn.Position = UDim2.new(0.5, 0, 1, -34)
+    noBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 90)
+    noBtn.Text = "取消"
+    noBtn.TextColor3 = Color3.new(1, 1, 1)
+    noBtn.Font = Enum.Font.GothamBold
+    noBtn.Parent = bg
+    local nc = Instance.new("UICorner"); nc.CornerRadius = UDim.new(0, 4); nc.Parent = noBtn
+
+    yesBtn.MouseButton1Click:Connect(function() dlg:Destroy(); callback() end)
+    noBtn.MouseButton1Click:Connect(function() dlg:Destroy() end)
+end
+
+-- 文本输入弹窗
+local function showInputDialog(title, defaultText, callback)
+    local dlg = Instance.new("ScreenGui")
+    dlg.Name = "InputDialog"
+    dlg.DisplayOrder = 1002
+    dlg.Parent = _guiParent
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(0, 220, 0, 120)
+    bg.Position = UDim2.new(0.5, -110, 0.5, -60)
+    bg.BackgroundColor3 = Color3.fromRGB(30, 25, 35)
+    bg.Parent = dlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 6); bc.Parent = bg
+    
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -20, 0, 25)
+    tLbl.Position = UDim2.new(0, 10, 0, 10)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Text = title
+    tLbl.TextColor3 = Color3.fromRGB(255, 200, 200)
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 13
+    tLbl.Parent = bg
+
+    local tb = Instance.new("TextBox")
+    tb.Size = UDim2.new(1, -40, 0, 30)
+    tb.Position = UDim2.new(0, 20, 0, 40)
+    tb.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+    tb.Text = defaultText
+    tb.TextColor3 = Color3.new(1, 1, 1)
+    tb.Font = Enum.Font.Gotham
+    tb.TextSize = 13
+    tb.ClearTextOnFocus = false
+    tb.Parent = bg
+    local tbc = Instance.new("UICorner"); tbc.CornerRadius = UDim.new(0, 4); tbc.Parent = tb
+
+    local yesBtn = Instance.new("TextButton")
+    yesBtn.Size = UDim2.new(0.4, -10, 0, 26)
+    yesBtn.Position = UDim2.new(0.1, 0, 1, -34)
+    yesBtn.BackgroundColor3 = Color3.fromRGB(60, 160, 90)
+    yesBtn.Text = "确认"
+    yesBtn.TextColor3 = Color3.new(1, 1, 1)
+    yesBtn.Font = Enum.Font.GothamBold
+    yesBtn.Parent = bg
+    local yc = Instance.new("UICorner"); yc.CornerRadius = UDim.new(0, 4); yc.Parent = yesBtn
+
+    local noBtn = Instance.new("TextButton")
+    noBtn.Size = UDim2.new(0.4, -10, 0, 26)
+    noBtn.Position = UDim2.new(0.5, 0, 1, -34)
+    noBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 90)
+    noBtn.Text = "取消"
+    noBtn.TextColor3 = Color3.new(1, 1, 1)
+    noBtn.Font = Enum.Font.GothamBold
+    noBtn.Parent = bg
+    local nc = Instance.new("UICorner"); nc.CornerRadius = UDim.new(0, 4); nc.Parent = noBtn
+
+    yesBtn.MouseButton1Click:Connect(function() dlg:Destroy(); callback(tb.Text) end)
+    noBtn.MouseButton1Click:Connect(function() dlg:Destroy() end)
+end
+
+-- ========== 主 UI 面板 ==========
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "DimensionalSlashUI"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 999
+screenGui.Parent = _guiParent
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 230, 0, 330) 
+mainFrame.Position = UDim2.new(0.5, -115, 0.5, -165)
+mainFrame.BackgroundColor3 = Color3.fromRGB(25, 20, 30)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = screenGui
+
+local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, 8); corner.Parent = mainFrame
+local stroke = Instance.new("UIStroke"); stroke.Color = Color3.fromRGB(180, 100, 255); stroke.Parent = mainFrame
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 22)
+titleBar.BackgroundColor3 = Color3.fromRGB(50, 30, 60)
+titleBar.Parent = mainFrame
+local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 8); tc.Parent = titleBar
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1, -30, 1, 0)
+titleText.Position = UDim2.new(0, 8, 0, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "⚔️ 次元斩 4.3 (管理版)"
+titleText.TextColor3 = Color3.fromRGB(255, 200, 255)
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = 11
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.Parent = titleBar
+
+local collapseBtn = Instance.new("TextButton")
+collapseBtn.Size = UDim2.new(0, 18, 0, 18)
+collapseBtn.Position = UDim2.new(1, -20, 0, 2)
+collapseBtn.BackgroundColor3 = Color3.fromRGB(80, 50, 90)
+collapseBtn.Text = "-"
+collapseBtn.TextColor3 = Color3.new(1, 1, 1)
+collapseBtn.Font = Enum.Font.GothamBold
+collapseBtn.TextSize = 12
+collapseBtn.Parent = titleBar
+local cbc = Instance.new("UICorner"); cbc.CornerRadius = UDim.new(0, 4); cbc.Parent = collapseBtn
+
+local function createBtn(text, y, h, color, parent)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -20, 0, h)
+    b.Position = UDim2.new(0, 10, 0, y)
+    b.BackgroundColor3 = color
+    b.Text = text; b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold; b.TextSize = 10
+    b.Parent = parent or mainFrame
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = b
+    return b
+end
+
+local mainBtn = createBtn("开启次元斩: 关", 26, 26, Color3.fromRGB(80, 80, 100))
+
+-- 修改这里：初始文字改为“长按列表”
+local protectBtn = createBtn("🎯 短按保护/长按列表", 56, 20, Color3.fromRGB(200, 150, 50))
+protectBtn.Size = UDim2.new(0.48, -15, 0, 20)
+
+-- 按钮提示：长按管理
+local addSameTypeBtn = createBtn("🔍 同类添加/长按管理", 56, 20, Color3.fromRGB(100, 150, 200))
+addSameTypeBtn.Size = UDim2.new(0.48, -15, 0, 20)
+addSameTypeBtn.Position = UDim2.new(0.52, 5, 0, 56)
+
+local returnToggleBtn = createBtn("自动回传: 关", 80, 20, Color3.fromRGB(80, 80, 100))
+returnToggleBtn.Size = UDim2.new(0.48, -15, 0, 20)
+returnToggleBtn.Position = UDim2.new(0, 10, 0, 80)
+
+local manualReturnBtn = createBtn("🔄 手动回传", 80, 20, Color3.fromRGB(50, 150, 150))
+manualReturnBtn.Size = UDim2.new(0.48, -15, 0, 20)
+manualReturnBtn.Position = UDim2.new(0.52, 5, 0, 80)
+
+local recordBtn = createBtn("📌 记录点", 104, 20, Color3.fromRGB(70, 130, 180))
+recordBtn.Size = UDim2.new(0.48, -15, 0, 20)
+recordBtn.Position = UDim2.new(0, 10, 0, 104)
+
+local clearCacheBtn = createBtn("🧹 清理缓存", 104, 20, Color3.fromRGB(150, 80, 80))
+clearCacheBtn.Size = UDim2.new(0.48, -15, 0, 20)
+clearCacheBtn.Position = UDim2.new(0.52, 5, 0, 104)
+
+local paramFrame = Instance.new("Frame")
+paramFrame.Size = UDim2.new(1, -20, 0, 128)
+paramFrame.Position = UDim2.new(0, 10, 0, 128)
+paramFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+paramFrame.Parent = mainFrame
+local pfc = Instance.new("UICorner"); pfc.CornerRadius = UDim.new(0, 5); pfc.Parent = paramFrame
+
+local function createParam(label, default, x, y)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0, 30, 0, 18); lbl.Position = UDim2.new(0, x, 0, y)
+    lbl.BackgroundTransparency = 1; lbl.Text = label; lbl.TextColor3 = Color3.fromRGB(200, 200, 220)
+    lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10; lbl.Parent = paramFrame
+    
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(0, 35, 0, 18); box.Position = UDim2.new(0, x + 28, 0, y)
+    box.BackgroundColor3 = Color3.fromRGB(50, 50, 60); box.Text = tostring(default)
+    box.TextColor3 = Color3.new(1, 1, 1); box.Font = Enum.Font.Code; box.TextSize = 10
+    box.ClearTextOnFocus = false; box.Parent = paramFrame
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 4); bc.Parent = box
+    return box
+end
+
+local tickBox = createParam("停留", CONFIG.tickRate, 5, 5)
+local offXBox = createParam("X:", CONFIG.offsetX, 115, 5)
+local offYBox = createParam("Y:", CONFIG.offsetY, 5, 26)
+local offZBox = createParam("Z:", CONFIG.offsetZ, 115, 26)
+local distBox = createParam("距离", CONFIG.maxDistance, 5, 47)
+
+local resetParamBtn = createBtn("重置参数", 65, 18, Color3.fromRGB(150, 100, 50), paramFrame)
+resetParamBtn.Size = UDim2.new(0.3, -10, 0, 20)
+
+local freezeBtn = createBtn("防坠XYZ: 关", 65, 18, Color3.fromRGB(80, 80, 100), paramFrame)
+freezeBtn.Size = UDim2.new(0.32, -10, 0, 20)
+freezeBtn.Position = UDim2.new(0.32, 5, 0, 65)
+
+local scanModeBtn = createBtn("扫描: 全图", 65, 18, Color3.fromRGB(100, 150, 100), paramFrame)
+scanModeBtn.Size = UDim2.new(0.34, -10, 0, 20)
+scanModeBtn.Position = UDim2.new(0.66, 0, 0, 65)
+
+local oneShotBtn = createBtn("📸 扫一次屏幕", 93, 18, Color3.fromRGB(200, 100, 100), paramFrame)
+oneShotBtn.Size = UDim2.new(1, -10, 0, 22)
+oneShotBtn.Position = UDim2.new(0, 5, 0, 95)
+
+local statusText = Instance.new("TextLabel")
+statusText.Size = UDim2.new(1, -20, 0, 20)
+statusText.Position = UDim2.new(0, 10, 0, 260)
+statusText.BackgroundTransparency = 1
+statusText.Text = "状态: 等待操作..."
+statusText.TextColor3 = Color3.fromRGB(150, 255, 150)
+statusText.Font = Enum.Font.Code; statusText.TextSize = 10
+statusText.TextXAlignment = Enum.TextXAlignment.Left; statusText.TextWrapped = true
+statusText.Parent = mainFrame
+
+local exitBtn = createBtn("❌ 停止并清理退出", 295, 24, Color3.fromRGB(180, 50, 50))
+
+-- 小悬浮窗
+local miniFrame = Instance.new("Frame")
+miniFrame.Size = UDim2.new(0, 110, 0, 34)
+miniFrame.Position = mainFrame.Position
+miniFrame.BackgroundColor3 = Color3.fromRGB(25, 20, 30)
+miniFrame.BorderSizePixel = 0
+miniFrame.Active = true
+miniFrame.Visible = false
+miniFrame.Parent = screenGui
+local mfc = Instance.new("UICorner"); mfc.CornerRadius = UDim.new(0, 6); mfc.Parent = miniFrame
+local mfs = Instance.new("UIStroke"); mfs.Color = Color3.fromRGB(180, 100, 255); mfs.Parent = miniFrame
+
+local miniStatusText = Instance.new("TextLabel")
+miniStatusText.Size = UDim2.new(1, -30, 1, 0)
+miniStatusText.Position = UDim2.new(0, 8, 0, 0)
+miniStatusText.BackgroundTransparency = 1
+miniStatusText.Text = "次元斩: 待命"
+miniStatusText.TextColor3 = Color3.fromRGB(150, 255, 150)
+miniStatusText.Font = Enum.Font.GothamBold
+miniStatusText.TextSize = 11
+miniStatusText.TextXAlignment = Enum.TextXAlignment.Left
+miniStatusText.Parent = miniFrame
+
+local expandBtn = Instance.new("TextButton")
+expandBtn.Size = UDim2.new(0, 18, 0, 18)
+expandBtn.Position = UDim2.new(1, -20, 0, 8)
+expandBtn.BackgroundColor3 = Color3.fromRGB(80, 50, 90)
+expandBtn.Text = "+"
+expandBtn.TextColor3 = Color3.new(1, 1, 1)
+expandBtn.Font = Enum.Font.GothamBold
+expandBtn.TextSize = 12
+expandBtn.Parent = miniFrame
+local ebc = Instance.new("UICorner"); ebc.CornerRadius = UDim.new(0, 4); ebc.Parent = expandBtn
+
+-- 拖拽逻辑
+local function makeDraggable(frame, handle)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging then return end
+            dragging = true; dragInput = input
+            dragStart = input.Position; startPos = frame.Position
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        local matched = (input == dragInput) or 
+            (dragInput and dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+        if matched then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if not dragging then return end
+        if input == dragInput then dragging = false; dragInput = nil end
+    end)
+end
+makeDraggable(mainFrame, titleBar)
+makeDraggable(miniFrame, miniFrame)
+
+collapseBtn.MouseButton1Click:Connect(function()
+    mainFrame.Visible = false
+    miniFrame.Position = mainFrame.Position
+    miniFrame.Visible = true
+end)
+expandBtn.MouseButton1Click:Connect(function()
+    miniFrame.Visible = false
+    mainFrame.Position = miniFrame.Position
+    mainFrame.Visible = true
+end)
+
+-- ========== 核心逻辑 ==========
+local function updateStatus(text, isGood)
+    statusText.Text = text
+    if isGood then statusText.TextColor3 = Color3.fromRGB(150, 255, 150)
+    else statusText.TextColor3 = Color3.fromRGB(255, 150, 150) end
+    
+    if text:find("打击中") then
+        miniStatusText.Text = "斩击: 运行中"
+        miniStatusText.TextColor3 = Color3.fromRGB(255, 100, 200)
+    elseif text:find("回传") then
+        miniStatusText.Text = "状态: 回传中"
+        miniStatusText.TextColor3 = Color3.fromRGB(100, 200, 255)
+    elseif text:find("等待") or text:find("停止") or text:find("记录") then
+        miniStatusText.Text = "次元斩: 待命"
+        miniStatusText.TextColor3 = Color3.fromRGB(150, 255, 150)
+    else
+        miniStatusText.Text = text:sub(1, 10)
+    end
+end
+
+local function updateParams()
+    CONFIG.tickRate = tonumber(tickBox.Text) or 0.2
+    CONFIG.offsetX = tonumber(offXBox.Text) or 0
+    CONFIG.offsetY = tonumber(offYBox.Text) or 8
+    CONFIG.offsetZ = tonumber(offZBox.Text) or 0
+    CONFIG.maxDistance = tonumber(distBox.Text) or 99999
+    if CONFIG.maxDistance <= 0 then CONFIG.maxDistance = 99999 end
+end
+tickBox.FocusLost:Connect(updateParams)
+offXBox.FocusLost:Connect(updateParams)
+offYBox.FocusLost:Connect(updateParams)
+offZBox.FocusLost:Connect(updateParams)
+distBox.FocusLost:Connect(updateParams)
+
+resetParamBtn.MouseButton1Click:Connect(function()
+    tickBox.Text = "0.2"; offXBox.Text = "0"; offYBox.Text = "8"; offZBox.Text = "0"; distBox.Text = "99999"
+    updateParams()
+end)
+
+freezeBtn.MouseButton1Click:Connect(function()
+    CONFIG.freezePlayer = not CONFIG.freezePlayer
+    if CONFIG.freezePlayer then
+        freezeBtn.Text = "防坠XYZ: 开"
+        freezeBtn.BackgroundColor3 = Color3.fromRGB(50, 150, 100)
+    else
+        freezeBtn.Text = "防坠XYZ: 关"
+        freezeBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+    end
+end)
+
+scanModeBtn.MouseButton1Click:Connect(function()
+    if CONFIG.scanMode == "global" then
+        CONFIG.scanMode = "screen"
+        scanModeBtn.Text = "扫描: 屏幕"
+        scanModeBtn.BackgroundColor3 = Color3.fromRGB(200, 150, 50)
+    else
+        CONFIG.scanMode = "global"
+        scanModeBtn.Text = "扫描: 全图"
+        scanModeBtn.BackgroundColor3 = Color3.fromRGB(100, 150, 100)
+    end
+end)
+
+local function getMobSignature(model)
+    local tAttr = model:GetAttribute("Type")
+    if tAttr then return "Type_" .. tostring(tAttr) end
+    local baseName = model.Name:gsub("%d+", ""):gsub("%s+", "")
+    return "Name_" .. baseName
+end
+
+local function isMobAlive(model)
+    if not model or not model.Parent or model.Parent.Name ~= "ENTITY_CONTAINER" then return false end
+    local sig = getMobSignature(model)
+    local learnedRule = MobFingerprints[sig]
+    if learnedRule then
+        if learnedRule == "NoHitbox" then
+            if not CollectionService:HasTag(model, "Hitbox") then return false end
+        elseif learnedRule == "NoHealthBar" then
+            if not model:FindFirstChild("HealthBar") then return false end
+        elseif learnedRule == "NoDress" then
+            if not model:FindFirstChild("Dress") then return false end
+        elseif learnedRule == "NoRootPart" then
+            if not model:FindFirstChild("HumanoidRootPart") then return false end
+        end
+    end
+    for _, child in ipairs(model:GetChildren()) do
+        if child:IsA("BasePart") then return true end
+    end
+    return false
+end
+
+local function learnDeathPattern(model)
+    local sig = getMobSignature(model)
+    if MobFingerprints[sig] then return end
+    if not CollectionService:HasTag(model, "Hitbox") then
+        MobFingerprints[sig] = "NoHitbox"
+    elseif not model:FindFirstChild("HealthBar") then
+        MobFingerprints[sig] = "NoHealthBar"
+    elseif not model:FindFirstChild("Dress") then
+        MobFingerprints[sig] = "NoDress"
+    elseif not model:FindFirstChild("HumanoidRootPart") then
+        MobFingerprints[sig] = "NoRootPart"
+    end
+end
+
+local function getMainPart(model)
+    return model:FindFirstChild("HumanoidRootPart") 
+        or model:FindFirstChild("Head") 
+        or model.PrimaryPart 
+        or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local function isValidDistance(myPos, targetPos)
+    return (myPos - targetPos).Magnitude <= CONFIG.maxDistance
+end
+
+local function getScreenMobs()
+    local mobs = {}
+    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+    local vp = camera.ViewportSize
+    local char = player.Character
+    local myPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
+    
+    for _, obj in ipairs(container:GetChildren()) do
+        if obj:IsA("Model") and not protectedMobs[obj] and isMobAlive(obj) then
+            local mainPart = getMainPart(obj)
+            if mainPart and isValidDistance(myPos, mainPart.Position) then
+                local sp, onScreen = camera:WorldToViewportPoint(mainPart.Position)
+                if onScreen and sp.Z > 0 and sp.X > 0 and sp.X < vp.X and sp.Y > 0 and sp.Y < vp.Y then
+                    table.insert(mobs, {model = obj, part = mainPart})
+                end
+            end
+        end
+    end
+    return mobs
+end
+
+oneShotBtn.MouseButton1Click:Connect(function()
+    local screenMobs = getScreenMobs()
+    if #screenMobs == 0 then
+        updateStatus("状态: 屏幕内没有活物或距离过远!", false)
+        return
+    end
+    
+    CONFIG.scanMode = "screen"
+    scanModeBtn.Text = "扫描: 屏幕"
+    scanModeBtn.BackgroundColor3 = Color3.fromRGB(200, 150, 50)
+    
+    pendingMobs = screenMobs
+    updateStatus("状态: 已记录屏幕内 " .. #pendingMobs .. " 只怪")
+    oneShotBtn.Text = "已记录!"
+    task.delay(1, function() if oneShotBtn and oneShotBtn.Parent then oneShotBtn.Text = "📸 扫一次屏幕" end end)
+end)
+
+local function getMobUnderCrosshair()
+    local vp = camera.ViewportSize
+    local cx, cy = vp.X / 2, vp.Y / 2
+    local ray = camera:ViewportPointToRay(cx, cy)
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = {player.Character}
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+
+    if hit and hit.Instance then
+        local cur = hit.Instance
+        while cur and cur ~= workspace do
+            if cur:IsA("Model") and isMobAlive(cur) then
+                return cur
+            end
+            cur = cur.Parent
+        end
+    end
+
+    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+    local bestMob, minDist = nil, 150 
+    for _, mob in ipairs(container:GetChildren()) do
+        if mob:IsA("Model") and isMobAlive(mob) then
+            local mainPart = getMainPart(mob)
+            if mainPart then
+                local sp, onScreen = camera:WorldToViewportPoint(mainPart.Position)
+                if onScreen and sp.Z > 0 then
+                    local dist = math.sqrt((sp.X - cx) ^ 2 + (sp.Y - cy) ^ 2)
+                    if dist < minDist then
+                        minDist = dist; bestMob = mob
+                    end
+                end
+            end
+        end
+    end
+    return bestMob
+end
+
+-- ========== 管理界面 UI ==========
+local function openManageWindow()
+    local manageDlg = Instance.new("ScreenGui")
+    manageDlg.Name = "ManageWindow"
+    manageDlg.DisplayOrder = 1000
+    manageDlg.Parent = _guiParent
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(0, 280, 0, 320)
+    bg.Position = UDim2.new(0.5, -140, 0.5, -180)
+    bg.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    bg.Parent = manageDlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
+    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(100, 200, 255); bs.Parent = bg
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -20, 0, 25)
+    title.Position = UDim2.new(0, 10, 0, 10)
+    title.BackgroundTransparency = 1
+    title.Text = "📋 目标管理 (" .. #pendingMobs .. " 只)"
+    title.TextColor3 = Color3.fromRGB(255, 200, 200)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.Parent = bg
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 24, 0, 24)
+    closeBtn.Position = UDim2.new(1, -30, 0, 8)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Parent = bg
+    local cbc = Instance.new("UICorner"); cbc.CornerRadius = UDim.new(0, 4); cbc.Parent = closeBtn
+    closeBtn.MouseButton1Click:Connect(function() manageDlg:Destroy() end)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -20, 1, -100)
+    scroll.Position = UDim2.new(0, 10, 0, 40)
+    scroll.BackgroundColor3 = Color3.fromRGB(15, 20, 25)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = bg
+    local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 5); sc.Parent = scroll
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4); layout.Parent = scroll
+
+    local function refreshList()
+        for _, child in ipairs(scroll:GetChildren()) do
+            if child:IsA("Frame") then child:Destroy() end
+        end
+
+        for i, data in ipairs(pendingMobs) do
+            local row = Instance.new("Frame")
+            row.Size = UDim2.new(1, -4, 0, 30)
+            row.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+            row.Parent = scroll
+            local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 4); rc.Parent = row
+
+            local note = mobNotes[data.model] or data.model.Name
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Size = UDim2.new(1, -90, 1, 0)
+            nameLbl.Position = UDim2.new(0, 5, 0, 0)
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.Text = i .. ". " .. note
+            nameLbl.TextColor3 = Color3.fromRGB(200, 230, 255)
+            nameLbl.Font = Enum.Font.Gotham; nameLbl.TextSize = 10
+            nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            nameLbl.Parent = row
+
+            -- 备注按钮
+            local noteBtn = Instance.new("TextButton")
+            noteBtn.Size = UDim2.new(0, 35, 0, 20)
+            noteBtn.Position = UDim2.new(1, -80, 0, 5)
+            noteBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 180)
+            noteBtn.Text = "备注"; noteBtn.TextColor3 = Color3.new(1, 1, 1)
+            noteBtn.Font = Enum.Font.GothamBold; noteBtn.TextSize = 9
+            noteBtn.Parent = row
+            local nbc = Instance.new("UICorner"); nbc.CornerRadius = UDim.new(0, 3); nbc.Parent = noteBtn
+
+            noteBtn.MouseButton1Click:Connect(function()
+                showInputDialog("输入备注 [" .. data.model.Name .. "]", note, function(text)
+                    mobNotes[data.model] = text
+                    refreshList()
+                end)
+            end)
+
+            -- 删除按钮
+            local delBtn = Instance.new("TextButton")
+            delBtn.Size = UDim2.new(0, 35, 0, 20)
+            delBtn.Position = UDim2.new(1, -40, 0, 5)
+            delBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+            delBtn.Text = "移除"; delBtn.TextColor3 = Color3.new(1, 1, 1)
+            delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 9
+            delBtn.Parent = row
+            local dbc = Instance.new("UICorner"); dbc.CornerRadius = UDim.new(0, 3); dbc.Parent = delBtn
+
+            delBtn.MouseButton1Click:Connect(function()
+                table.remove(pendingMobs, i)
+                mobNotes[data.model] = nil
+                refreshList()
+            end)
+        end
+    end
+    refreshList()
+
+    local clearAllBtn = Instance.new("TextButton")
+    clearAllBtn.Size = UDim2.new(1, -20, 0, 30)
+    clearAllBtn.Position = UDim2.new(0, 10, 1, -40)
+    clearAllBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+    clearAllBtn.Text = "🗑 一键清空所有目标"
+    clearAllBtn.TextColor3 = Color3.new(1, 1, 1)
+    clearAllBtn.Font = Enum.Font.GothamBold
+    clearAllBtn.TextSize = 12
+    clearAllBtn.Parent = bg
+    local cbc2 = Instance.new("UICorner"); cbc2.CornerRadius = UDim.new(0, 5); cbc2.Parent = clearAllBtn
+
+    clearAllBtn.MouseButton1Click:Connect(function()
+        pendingMobs = {}
+        mobNotes = {}
+        manageDlg:Destroy()
+        updateStatus("状态: 已清空所有目标")
+    end)
+end
+
+-- 【新增】保护列表管理界面 UI
+local function openProtectManageWindow()
+    local manageDlg = Instance.new("ScreenGui")
+    manageDlg.Name = "ProtectManageWindow"
+    manageDlg.DisplayOrder = 1000
+    manageDlg.Parent = _guiParent
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(0, 280, 0, 320)
+    bg.Position = UDim2.new(0.5, -140, 0.5, -180)
+    bg.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    bg.Parent = manageDlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
+    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(255, 200, 100); bs.Parent = bg -- 改成金黄色边框区分
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -20, 0, 25)
+    title.Position = UDim2.new(0, 10, 0, 10)
+    title.BackgroundTransparency = 1
+    title.Text = "🛡 保护列表管理"
+    title.TextColor3 = Color3.fromRGB(255, 220, 150)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.Parent = bg
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 24, 0, 24)
+    closeBtn.Position = UDim2.new(1, -30, 0, 8)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Parent = bg
+    local cbc = Instance.new("UICorner"); cbc.CornerRadius = UDim.new(0, 4); cbc.Parent = closeBtn
+    closeBtn.MouseButton1Click:Connect(function() manageDlg:Destroy() end)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -20, 1, -100)
+    scroll.Position = UDim2.new(0, 10, 0, 40)
+    scroll.BackgroundColor3 = Color3.fromRGB(15, 20, 25)
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = bg
+    local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 5); sc.Parent = scroll
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4); layout.Parent = scroll
+
+    local function refreshList()
+        for _, child in ipairs(scroll:GetChildren()) do
+            if child:IsA("Frame") then child:Destroy() end
+        end
+
+        local index = 1
+        for mob, _ in pairs(protectedMobs) do
+            -- 检查模型是否还存在
+            if mob and mob.Parent then
+                local row = Instance.new("Frame")
+                row.Size = UDim2.new(1, -4, 0, 30)
+                row.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+                row.Parent = scroll
+                local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 4); rc.Parent = row
+
+                local nameLbl = Instance.new("TextLabel")
+                nameLbl.Size = UDim2.new(1, -60, 1, 0)
+                nameLbl.Position = UDim2.new(0, 5, 0, 0)
+                nameLbl.BackgroundTransparency = 1
+                nameLbl.Text = index .. ". " .. mob.Name
+                nameLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+                nameLbl.Font = Enum.Font.Gotham; nameLbl.TextSize = 10
+                nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+                nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+                nameLbl.Parent = row
+
+                -- 取消保护按钮
+                local delBtn = Instance.new("TextButton")
+                delBtn.Size = UDim2.new(0, 50, 0, 20)
+                delBtn.Position = UDim2.new(1, -55, 0, 5)
+                delBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+                delBtn.Text = "移除"; delBtn.TextColor3 = Color3.new(1, 1, 1)
+                delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 9
+                delBtn.Parent = row
+                local dbc = Instance.new("UICorner"); dbc.CornerRadius = UDim.new(0, 3); dbc.Parent = delBtn
+
+                delBtn.MouseButton1Click:Connect(function()
+                    protectedMobs[mob] = nil
+                    refreshList()
+                end)
+                
+                index = index + 1
+            else
+                protectedMobs[mob] = nil -- 清理已销毁的引用
+            end
+        end
+    end
+    refreshList()
+
+    local clearAllBtn = Instance.new("TextButton")
+    clearAllBtn.Size = UDim2.new(1, -20, 0, 30)
+    clearAllBtn.Position = UDim2.new(0, 10, 1, -40)
+    clearAllBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+    clearAllBtn.Text = "🗑 解除所有保护"
+    clearAllBtn.TextColor3 = Color3.new(1, 1, 1)
+    clearAllBtn.Font = Enum.Font.GothamBold
+    clearAllBtn.TextSize = 12
+    clearAllBtn.Parent = bg
+    local cbc2 = Instance.new("UICorner"); cbc2.CornerRadius = UDim.new(0, 5); cbc2.Parent = clearAllBtn
+
+    clearAllBtn.MouseButton1Click:Connect(function()
+        protectedMobs = setmetatable({}, {__mode = "k"})
+        manageDlg:Destroy()
+        updateStatus("状态: 已清空所有保护")
+    end)
+end
+
+-- 【长按/短按识别】同类添加与管理
+local pressTime = 0
+local longPressTriggered = false
+local pressInput = nil
+
+addSameTypeBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        pressTime = tick()
+        longPressTriggered = false
+        pressInput = input
+        
+        task.spawn(function()
+            task.wait(0.5)
+            if not longPressTriggered and pressInput == input then
+                longPressTriggered = true
+                openManageWindow()
+            end
+        end)
+    end
+end)
+
+addSameTypeBtn.InputEnded:Connect(function(input)
+    if input ~= pressInput then return end
+    pressInput = nil
+    if longPressTriggered then return end
+    
+    local duration = tick() - pressTime
+    if duration < 0.5 then
+        -- 短按：添加同类
+        local targetMob = getMobUnderCrosshair()
+        if not targetMob then
+            updateStatus("状态: 准星未对准生物!", false)
+            return
+        end
+
+        local sig = getMobSignature(targetMob)
+        local collected = {}
+        local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+        for _, obj in ipairs(container:GetChildren()) do
+            if obj:IsA("Model") and not protectedMobs[obj] and isMobAlive(obj) then
+                if getMobSignature(obj) == sig then
+                    local mainPart = getMainPart(obj)
+                    if mainPart then table.insert(collected, {model = obj, part = mainPart}) end
+                end
+            end
+        end
+
+        if #collected == 0 then
+            updateStatus("状态: 未找到同类生物!", false)
+            return
+        end
+
+        pendingMobs = collected
+        CONFIG.scanMode = "screen"
+        scanModeBtn.Text = "扫描: 列表"
+        scanModeBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+        
+        updateStatus("状态: 已抓取同类 " .. #pendingMobs .. " 只，请手动开启!")
+        addSameTypeBtn.Text = "已抓取 " .. #pendingMobs .. " 只"
+        task.delay(2, function() if addSameTypeBtn and addSameTypeBtn.Parent then addSameTypeBtn.Text = "🔍 同类添加/长按管理" end end)
+    end
+end)
+
+-- 保护按钮逻辑（修改了长按打开新列表）
+pressTime = 0
+longPressTriggered = false
+pressInput = nil
+
+protectBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        pressTime = tick()
+        longPressTriggered = false
+        pressInput = input
+        
+        task.spawn(function()
+            task.wait(0.5)
+            if not longPressTriggered and pressInput == input then
+                longPressTriggered = true
+                -- 修改这里：长按打开保护管理列表
+                openProtectManageWindow()
+            end
+        end)
+    end
+end)
+
+protectBtn.InputEnded:Connect(function(input)
+    if input ~= pressInput then return end
+    pressInput = nil
+    if longPressTriggered then return end
+    
+    local duration = tick() - pressTime
+    if duration < 0.5 then
+        local mob = getMobUnderCrosshair()
+        if not mob then
+            protectBtn.Text = "未对准目标!"
+            task.delay(1, function() if protectBtn.Parent then protectBtn.Text = "🎯 短按保护/长按列表" end end)
+            return
+        end
+
+        if protectedMobs[mob] then
+            showDialog("🛡 取消保护", "目标已在保护列表，确定取消保护吗？", function()
+                protectedMobs[mob] = nil
+                updateStatus("状态: 已取消保护目标")
+            end)
+        else
+            protectedMobs[mob] = true
+            protectBtn.Text = "已保护!"
+            task.delay(1, function() if protectBtn.Parent then protectBtn.Text = "🎯 短按保护/长按列表" end end)
+        end
+    end
+end)
+
+clearCacheBtn.MouseButton1Click:Connect(function()
+    MobFingerprints = {}
+    updateStatus("状态: 缓存及学习特征已清理")
+    clearCacheBtn.Text = "已清理!"
+    task.delay(1, function() if clearCacheBtn.Parent then clearCacheBtn.Text = "🧹 清理缓存" end end)
+end)
+
+local function getFloorPart(char)
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local rayParams = RaycastParams.new()
+    rayParams.FilterDescendantsInstances = {char}
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    local rayResult = workspace:Raycast(hrp.Position, Vector3.new(0, -8, 0), rayParams)
+    if rayResult then
+        return rayResult.Instance
+    end
+    return nil
+end
+
+local function findVehicleModel(part)
+    if not part then return nil end
+    local cur = part
+    while cur and cur ~= workspace do
+        if cur:IsA("Model") and (cur.PrimaryPart or cur.Name:lower():find("vehicle") or cur.Name:lower():find("car") or cur.Name:lower():find("bus") or cur.Name:lower():find("tram")) then
+            return cur
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+recordBtn.MouseButton1Click:Connect(function()
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local floorPart = getFloorPart(char)
+    local baseModel = findVehicleModel(floorPart)
+
+    if baseModel and baseModel.PrimaryPart then
+        local offsetCF = baseModel.PrimaryPart.CFrame:Inverse() * hrp.CFrame
+        returnData = { type = "vehicle", basePart = baseModel.PrimaryPart, offset = offsetCF, fallbackCF = hrp.CFrame }
+        updateStatus("状态: 记录【动态载具】点成功")
+    else
+        returnData = { type = "static", cframe = hrp.CFrame, fallbackCF = hrp.CFrame }
+        updateStatus("状态: 记录【静态】点成功")
+    end
+end)
+
+local function doReturn()
+    if not returnData or isReturning then return false end
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    currentTeleportCF = nil 
+    isReturning = true
+    
+    local wasAnchored = hrp.Anchored
+    hrp.Anchored = true
+    
+    local initTargetCF = nil
+    if returnData.type == "vehicle" then
+        if returnData.basePart and returnData.basePart.Parent then
+            initTargetCF = returnData.basePart.CFrame * returnData.offset
+        else
+            initTargetCF = returnData.fallbackCF
+            updateStatus("状态: 载具已销毁，启用世界坐标回传")
+        end
+    else
+        initTargetCF = returnData.cframe
+    end
+
+    if not initTargetCF then
+        isReturning = false
+        hrp.Anchored = wasAnchored
+        updateStatus("状态: 回传失败，数据已丢失", false)
+        return false
+    end
+    
+    hrp.CFrame = initTargetCF
+
+    local startT = tick()
+    local conn
+    conn = RunService.RenderStepped:Connect(function()
+        if not hrp or not hrp.Parent then
+            if conn then conn:Disconnect() end
+            return
+        end
+        
+        local targetCF = nil
+        if returnData.type == "vehicle" then
+            if returnData.basePart and returnData.basePart.Parent then
+                targetCF = returnData.basePart.CFrame * returnData.offset
+            else
+                targetCF = returnData.fallbackCF
+            end
+        else
+            targetCF = returnData.cframe
+        end
+        
+        if targetCF then
+            hrp.CFrame = targetCF
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.RotVelocity = Vector3.zero
+        end
+
+        if tick() - startT > 0.6 then
+            if conn then conn:Disconnect() end
+            hrp.Anchored = wasAnchored 
+            isReturning = false
+            updateStatus("状态: 回传锚定完成")
+        end
+    end)
+
+    return true
+end
+
+returnToggleBtn.MouseButton1Click:Connect(function()
+    returnEnabled = not returnEnabled
+    if returnEnabled then
+        returnToggleBtn.Text = "自动回传: 开"
+        returnToggleBtn.BackgroundColor3 = Color3.fromRGB(50, 150, 100)
+    else
+        returnToggleBtn.Text = "自动回传: 关"
+        returnToggleBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+    end
+end)
+
+manualReturnBtn.MouseButton1Click:Connect(function()
+    if not returnData then
+        updateStatus("状态: 尚未记录回传点!", false)
+        return
+    end
+    if doReturn() then
+        updateStatus("状态: 手动回传中...")
+    end
+end)
+
+local function getValidMobs()
+    local validMobs = {}
+    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+    local char = player.Character
+    local myPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
+
+    for _, obj in ipairs(container:GetChildren()) do
+        if obj:IsA("Model") and not protectedMobs[obj] then
+            if isMobAlive(obj) then
+                local mainPart = getMainPart(obj)
+                if mainPart and isValidDistance(myPos, mainPart.Position) then
+                    table.insert(validMobs, {model = obj, part = mainPart})
+                end
+            end
+        end
+    end
+    return validMobs
+end
+
+function startTeleportAttack()
+    if isFiring then return end
+    isFiring = true
+    hasClearedReturned = false
+
+    if CONFIG.scanMode == "screen" then
+        if #pendingMobs == 0 then
+            pendingMobs = getScreenMobs()
+        end
+        if #pendingMobs == 0 then
+            updateStatus("状态: 列表内没有活物或距离过远!", false)
+            isFiring = false
+            mainBtn.Text = "开启次元斩: 关"
+            mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+            return
+        end
+    end
+
+    task.spawn(function()
+        while isFiring do
+            local char = player.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local tool = char and char:FindFirstChildOfClass("Tool")
+            
+            if not hrp or hrp.Anchored then
+                task.wait(0.2)
+            elseif isReturning then
+                task.wait(0.1)
+            else
+                local currentTargets = {}
+                
+                if CONFIG.scanMode == "screen" then
+                    for i = #pendingMobs, 1, -1 do
+                        local data = pendingMobs[i]
+                        if not isMobAlive(data.model) or not data.part or not data.part.Parent or not isValidDistance(hrp.Position, data.part.Position) then
+                            table.remove(pendingMobs, i)
+                        else
+                            table.insert(currentTargets, data)
+                        end
+                    end
+                    
+                    if #currentTargets == 0 then
+                        isFiring = false
+                        mainBtn.Text = "开启次元斩: 关"
+                        mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+                        
+                        CONFIG.scanMode = "global"
+                        scanModeBtn.Text = "扫描: 全图"
+                        scanModeBtn.BackgroundColor3 = Color3.fromRGB(100, 150, 100)
+                        
+                        if returnEnabled and returnData then
+                            if doReturn() then updateStatus("状态: 列表目标清空，已回传") end
+                        else
+                            updateStatus("状态: 列表目标清空，已停止")
+                        end
+                        break
+                    end
+                else
+                    currentTargets = getValidMobs()
+                    if #currentTargets == 0 then
+                        if not hasClearedReturned then
+                            hasClearedReturned = true
+                            currentTeleportCF = nil 
+                            
+                            if returnEnabled and returnData then
+                                if doReturn() then updateStatus("状态: 全图清空，已自动回传") end
+                            else
+                                updateStatus("状态: 全图清空，等待刷新")
+                            end
+                        end
+                        task.wait(1)
+                        continue
+                    else
+                        hasClearedReturned = false
+                    end
+                end
+                
+                if #currentTargets > 0 then
+                    for i = #currentTargets, 2, -1 do
+                        local j = math.random(i)
+                        currentTargets[i], currentTargets[j] = currentTargets[j], currentTargets[i]
+                    end
+                    
+                    updateStatus("状态: 打击中 (" .. #currentTargets .. " 只)")
+
+                    for i, data in ipairs(currentTargets) do
+                        if not isFiring or isReturning then break end
+                        
+                        local targetMob = data.model
+                        local targetPart = data.part
+                        if not targetPart or not targetPart.Parent then continue end
+                        if not isValidDistance(hrp.Position, targetPart.Position) then continue end
+
+                        local trackStart = tick()
+                        while tick() - trackStart < CONFIG.tickRate do
+                            if not isFiring or isReturning then break end
+                            
+                            if not isMobAlive(targetMob) or not targetPart.Parent then 
+                                learnDeathPattern(targetMob)
+                                break 
+                            end
+
+                            local offset = Vector3.new(CONFIG.offsetX, CONFIG.offsetY, CONFIG.offsetZ)
+                            local targetPos = targetPart.Position + offset
+                            local targetCF = CFrame.lookAt(targetPos, targetPart.Position)
+                            
+                            currentTeleportCF = targetCF
+
+                            pcall(function()
+                                hrp.CFrame = targetCF
+                                hrp.AssemblyLinearVelocity = Vector3.zero
+                                hrp.RotVelocity = Vector3.zero
+                            end)
+
+                            if tool then pcall(function() tool:Activate() end) end
+                            if VirtualUser then
+                                pcall(function()
+                                    VirtualUser:CaptureController()
+                                    VirtualUser:ClickButton1(Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2))
+                                end)
+                            end
+
+                            RunService.Heartbeat:Wait()
+                        end
+                    end
+                end
+            end
+            task.wait(0.05)
+        end
+    end)
+end
+
+RunService.RenderStepped:Connect(function()
+    if CONFIG.freezePlayer and isFiring and not isReturning and currentTeleportCF then
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and not hrp.Anchored then
+            hrp.CFrame = currentTeleportCF
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.RotVelocity = Vector3.zero
+        end
+    end
+end)
+
+mainBtn.MouseButton1Click:Connect(function()
+    if isFiring then
+        isFiring = false
+        currentTeleportCF = nil
+        mainBtn.Text = "开启次元斩: 关"
+        mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+        if returnEnabled and returnData then
+            if doReturn() then updateStatus("状态: 已停止并强制回传") end
+        else
+            updateStatus("状态: 已停止")
+        end
+    else
+        startTeleportAttack()
+        if isFiring then
+            mainBtn.Text = "开启次元斩: 开"
+            mainBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 200)
+        end
+    end
+end)
+
+exitBtn.MouseButton1Click:Connect(function()
+    isFiring = false
+    isReturning = false
+    currentTeleportCF = nil
+    protectedMobs = setmetatable({}, {__mode = "k"})
+    MobFingerprints = {}
+    pendingMobs = {}
+    mobNotes = {}
+    returnData = nil
+    if returnEnabled then doReturn() end
+    screenGui:Destroy()
+end)
