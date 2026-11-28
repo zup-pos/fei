@@ -49,6 +49,18 @@ local mobNotes = {}
 
 local MobFingerprints = {} 
 
+-- 【尸体学习】状态：默认全部关闭；学习结论只进候选列表，必须用户手动「加载尸体标记」才生效
+local learnStore = {}                                    -- [类型签名] = 最近一次样本
+local corpseCandidates = {}                              -- 候选尸体（对比得出的结论）
+local corpseCandidateByModel = setmetatable({}, {__mode = "k"})
+local corpseMarked = setmetatable({}, {__mode = "k"})    -- 生效中的尸体标记
+local corpseMarkOn = false
+local learnFloatOn = false
+local learnAutoOn = false
+local learnFloatGui = nil
+local learnRefresh = nil
+local openLearnWindow
+
 -- ========== 通用弹窗组件 ==========
 local function showDialog(title, text, callback)
     local dlg = Instance.new("ScreenGui")
@@ -613,6 +625,7 @@ end
 local function isMobAlive(model)
     if not model or not model.Parent then return false end
     if model == player.Character then return false end
+    if corpseMarked[model] then return false end
     if deadMobs[model] then return false end
     if checkFade(model) then
         deadMobs[model] = true
@@ -690,6 +703,7 @@ end
 local function isModelAliveRO(model)
     if not model or not model.Parent then return false end
     if model == player.Character then return false end
+    if corpseMarked[model] then return false end   -- 用户手动加载的尸体标记（可一键清理）
     if deadMobs[model] then return false end
     if isMobDeadStrong(model) then return false end
     if checkFade(model) then
@@ -894,17 +908,1026 @@ local function getMobUnderCrosshair()
     return bestMob
 end
 
+-- ========== 【尸体学习 v2】深层抓取 → 同一实例时间序列对比 ==========
+-- 红线：学习结论绝不写进 deadMobs；只有用户手动「加载尸体标记」后才屏蔽瞄准/传送
+-- v2：不再只抄部件名。从命中的部件反向扒出整个 Model 的全部状态
+--     （部件物理/渲染 + 属性 + 标签 + ValueBase + GUI + 声音 + 播放中的动画 + Humanoid 状态机 + 网络所有权 + 父容器）
+--     且只在「同一只」的前后两次采样之间对比，彻底消除跨实例位移误判
+
+local LEARN_MIN_GAP = 0.3      -- 同一只两次采样最小间隔(秒)
+local LEARN_DEAD_MIN = 4       -- 判「尸体」的最低死亡分
+local LEARN_ALIVE_MIN = 3      -- 判「活物」的最低活跃分
+local LEARN_CONF_MIN = 55      -- 判定的最低置信度(%)
+
+local LIVING_STATES = {
+    Running = true, Jumping = true, Swimming = true, Climbing = true,
+    Freefall = true, Landing = true, GettingUp = true, FallingDown = true,
+    Seated = true, PlatformStanding = true, RunningNoPhysics = true,
+}
+
+local probeHist = setmetatable({}, {__mode = "k"})   -- model -> {last = probe, n = 次数}
+local puppetSeen = setmetatable({}, {__mode = "k"})  -- 判定为木偶/装饰的实例
+local learnLocked = nil                                -- 自动学习锁定的同一只
+local learnLastProbe = nil                             -- 最近一次探测结果(UI 摘要)
+local learnDumpGui = nil
+
+local function colorHex(c)
+    local r = math.floor(math.clamp(c.R, 0, 1) * 255 + 0.5)
+    local g = math.floor(math.clamp(c.G, 0, 1) * 255 + 0.5)
+    local b = math.floor(math.clamp(c.B, 0, 1) * 255 + 0.5)
+    return string.format("%02X%02X%02X", r, g, b)
+end
+
+local function parentChain(model, depth)
+    local names = {}
+    local cur = model.Parent
+    local i = 0
+    while cur and i < (depth or 4) do
+        table.insert(names, cur.Name)
+        cur = cur.Parent
+        i = i + 1
+    end
+    return table.concat(names, " < ")
+end
+
+-- 拾取要记录的生物：准星优先，其次最近 40 米（都不看存活，尸体也要能记录）
+local function learnPickMob()
+    local cam = workspace.CurrentCamera
+    local char = player.Character
+    if cam then
+        local vp = cam.ViewportSize
+        local ray = cam:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+        local params = RaycastParams.new()
+        if char then params.FilterDescendantsInstances = {char} end
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+        if hit and hit.Instance then
+            local cur = hit.Instance
+            while cur and cur ~= workspace do
+                if cur:IsA("Model") and cur ~= char and cur:FindFirstChildWhichIsA("BasePart") then
+                    return cur
+                end
+                cur = cur.Parent
+            end
+        end
+    end
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+    local best, bestD = nil, 40
+    for _, obj in ipairs(container:GetChildren()) do
+        if obj:IsA("Model") and obj ~= char then
+            local mp = getMainPart(obj)
+            if mp then
+                local dd = (mp.Position - hrp.Position).Magnitude
+                if dd < bestD then bestD = dd; best = obj end
+            end
+        end
+    end
+    return best
+end
+
+-- 深层抓取：把这一个 Model 当前能观测到的一切状态都抄下来
+local function deepProbe(model)
+    if not model or not model.Parent then return nil end
+    local pivot = model:GetPivot().Position
+    local p = {
+        t = tick(),
+        key = getMobSignature(model),
+        name = model.Name,
+        chain = parentChain(model, 4),
+        pos = pivot,
+        classCount = {},
+        classKinds = 0,
+        parts = {},
+        partCount = 0,
+        minT = 1,
+        maxT = 0,
+        attrs = {},
+        tags = {},
+        values = {},
+        guis = {},
+        guiCount = 0,
+        sounds = {},
+        soundCount = 0,
+        anims = {},
+        animCount = 0,
+        humState = nil,
+        humHealth = -1,
+        humMax = -1,
+        moveDir = 0,
+        speed = 0,
+        netOwner = nil,
+        anchoredAll = true,
+        motorCount = 0,
+        attachmentCount = 0,
+        isPuppet = false,
+        kind = "?",
+        model = model,
+    }
+
+    local okTags, tags = pcall(function() return CollectionService:GetTags(model) end)
+    if okTags and tags then p.tags = tags end
+    local okAttrs, attrs = pcall(function() return model:GetAttributes() end)
+    if okAttrs and attrs then
+        for k, v in pairs(attrs) do p.attrs[tostring(k)] = tostring(v) end
+    end
+
+    for _, d in ipairs(model:GetDescendants()) do
+        local cn = d.ClassName
+        p.classCount[cn] = (p.classCount[cn] or 0) + 1
+
+        if d:IsA("BasePart") then
+            p.partCount = p.partCount + 1
+            if d.Name ~= "HumanoidRootPart" then
+                if d.Transparency < p.minT then p.minT = d.Transparency end
+                if d.Transparency > p.maxT then p.maxT = d.Transparency end
+            end
+            local vel = 0
+            local okV, av = pcall(function() return d.AssemblyLinearVelocity end)
+            if okV and av then vel = Vector3.new(av.X, 0, av.Z).Magnitude end
+            table.insert(p.parts, {
+                name = d.Name,
+                cls = cn,
+                t = d.Transparency,
+                r = d.Reflectance,
+                mat = tostring(d.Material),
+                col = colorHex(d.Color),
+                size = d.Size,
+                anch = d.Anchored,
+                collide = d.CanCollide,
+                touch = d.CanTouch,
+                massless = d.Massless,
+                rel = d.Position - pivot,
+                spd = vel,
+            })
+        elseif d:IsA("Motor6D") then
+            p.motorCount = p.motorCount + 1
+        elseif d:IsA("Attachment") then
+            p.attachmentCount = p.attachmentCount + 1
+        elseif d:IsA("ValueBase") then
+            local ok2, v = pcall(function() return d.Value end)
+            p.values[d.Name] = ok2 and tostring(v) or "?"
+        elseif d:IsA("Sound") then
+            p.soundCount = p.soundCount + 1
+            if d.IsPlaying then
+                table.insert(p.sounds, tostring(d.Name) .. "|" .. tostring(d.SoundId))
+            end
+        elseif d:IsA("GuiObject") then
+            p.guiCount = p.guiCount + 1
+            local txt = nil
+            if d:IsA("TextLabel") or d:IsA("TextButton") then txt = d.Text end
+            table.insert(p.guis, {name = tostring(d.Name), cls = cn, vis = d.Visible, text = txt})
+        elseif d:IsA("Animator") then
+            local ok3, tracks = pcall(function() return d:GetPlayingAnimationTracks() end)
+            if ok3 and tracks then
+                for _, tr in ipairs(tracks) do
+                    if tr and tr.Animation then
+                        p.animCount = p.animCount + 1
+                        table.insert(p.anims, tostring(tr.Animation.Name) .. "=" .. string.format("%.2f", tr.WeightCurrent or 0))
+                    end
+                end
+            end
+        end
+    end
+
+    p.classKinds = 0
+    for _ in pairs(p.classCount) do p.classKinds = p.classKinds + 1 end
+    p.anchoredAll = (p.partCount > 0)
+    for _, pt in ipairs(p.parts) do
+        if not pt.anch then p.anchoredAll = false; break end
+    end
+
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum then
+        p.humHealth = hum.Health
+        p.humMax = hum.MaxHealth
+        local ok4, st = pcall(function() return hum:GetState() end)
+        p.humState = ok4 and tostring(st) or nil
+        p.moveDir = hum.MoveDirection.Magnitude
+    end
+
+    local root = (hum and hum.RootPart) or model:FindFirstChild("HumanoidRootPart") or getMainPart(model)
+    if root then
+        local ok5, av = pcall(function() return root.AssemblyLinearVelocity end)
+        if ok5 and av then p.speed = Vector3.new(av.X, 0, av.Z).Magnitude end
+        local ok6, owner = pcall(function() return root:GetNetworkOwner() end)
+        if ok6 and owner then
+            p.netOwner = tostring(owner.Name or owner.UserId or "?")
+        end
+    end
+
+    p.isPuppet = (p.partCount > 0 and p.anchoredAll and (hum == nil) and p.animCount == 0)
+    if p.isPuppet then
+        p.kind = "木偶/装饰(全锚定,无Humanoid,无动画)"
+    elseif hum then
+        p.kind = "Humanoid(" .. tostring(p.humState) .. ") 血" .. string.format("%.0f", p.humHealth)
+    else
+        p.kind = "无Humanoid(自制怪/未知)"
+    end
+    return p
+end
+
+-- 对比同一只的前后两次探测：分项加权 → 尸体 / 活物 / 木偶 / 不确定
+local function diffProbe(prev, cur)
+    local r = { dead = 0, alive = 0, hits = {}, changed = {} }
+    local function A(w, txt) r.alive = r.alive + w; table.insert(r.hits, "活+" .. w .. " " .. txt) end
+    local function D(w, txt) r.dead = r.dead + w; table.insert(r.hits, "尸+" .. w .. " " .. txt) end
+    local function C(txt) table.insert(r.changed, txt) end
+
+    -- 1) Humanoid 状态机（最硬的证据）
+    if prev.humState ~= cur.humState then
+        C("状态" .. tostring(prev.humState) .. "→" .. tostring(cur.humState))
+        if cur.humState == "Dead" or cur.humState == "Ragdoll" or cur.humState == "Physics" then
+            D(6, "状态机=" .. tostring(cur.humState))
+        elseif LIVING_STATES[cur.humState] then
+            A(3, "状态机=" .. tostring(cur.humState))
+        end
+    elseif cur.humState and LIVING_STATES[cur.humState] then
+        A(1, "保持在" .. tostring(cur.humState))
+    end
+
+    -- 2) 血量
+    if prev.humHealth > 0 and cur.humHealth <= 0 then D(6, "血量归零") end
+    if prev.humHealth >= 0 and cur.humHealth > 0 and prev.humHealth <= 0 then A(3, "血量回升") end
+    if prev.humHealth >= 0 and cur.humHealth >= 0 and math.abs(cur.humHealth - prev.humHealth) > 0.5 then
+        C(string.format("血量 %.0f→%.0f", prev.humHealth, cur.humHealth))
+    end
+
+    -- 3) 锚定（尸体常被整组锚死）
+    if (not prev.anchoredAll) and cur.anchoredAll then D(5, "由可动变全锚定") end
+    if prev.anchoredAll and (not cur.anchoredAll) then A(2, "由全锚定变可动") end
+
+    -- 4) 运动（速度比坐标差可靠）
+    if cur.speed > 2 and not cur.anchoredAll then
+        A(3, string.format("水平速度%.1f", cur.speed))
+    elseif prev.speed > 2 and cur.speed <= 0.5 then
+        D(2, string.format("速度%.1f→%.1f", prev.speed, cur.speed))
+    end
+    if cur.moveDir > 0.1 then A(2, "Humanoid有输入方向") end
+
+    -- 5) 动画
+    if cur.animCount > prev.animCount then
+        A(3, "动画在播 " .. table.concat(cur.anims, ","))
+    elseif prev.animCount > 0 and cur.animCount == 0 then
+        D(4, "动画全停")
+    elseif prev.animCount > 0 and cur.animCount > 0 and prev.anims[1] ~= cur.anims[1] then
+        C("动画切换 " .. tostring(prev.anims[1]) .. "→" .. tostring(cur.anims[1]))
+    end
+
+    -- 6) 声音
+    if #cur.sounds > #prev.sounds then A(1, "声音播放 " .. tostring(cur.sounds[#cur.sounds])) end
+    if #prev.sounds > 0 and #cur.sounds == 0 then D(2, "声音停止") end
+
+    -- 7) 透明度
+    local dT = cur.minT - prev.minT
+    if dT >= 0.2 then D(3, string.format("变糊+%.2f", dT))
+    elseif dT <= -0.2 then A(2, string.format("变清晰%.2f", dT)) end
+
+    -- 8) 结构瓦解
+    if cur.partCount < prev.partCount then D(3, "部件少" .. (prev.partCount - cur.partCount)) end
+    if cur.motorCount < prev.motorCount then D(3, "骨骼少" .. (prev.motorCount - cur.motorCount)) end
+    if cur.attachmentCount < prev.attachmentCount then D(1, "Attachment少") end
+
+    local relMoved, checked = 0, 0
+    for i = 1, math.min(#prev.parts, #cur.parts) do
+        if prev.parts[i].name == cur.parts[i].name then
+            checked = checked + 1
+            if (prev.parts[i].rel - cur.parts[i].rel).Magnitude > 0.8 then relMoved = relMoved + 1 end
+        end
+    end
+    if checked > 0 and (relMoved / checked) > 0.3 then
+        D(4, "部件相对位置散架 " .. relMoved .. "/" .. checked)
+    end
+
+    -- 9) GUI（血条/名牌）
+    if cur.guiCount < prev.guiCount then D(3, "GUI消失" .. (prev.guiCount - cur.guiCount)) end
+    if cur.guiCount > prev.guiCount then A(1, "GUI出现") end
+
+    -- 10) 父容器（被挪进 Dead/Corpse/Debris 目录）
+    if prev.chain ~= cur.chain then
+        D(5, "被移动到 " .. tostring(cur.chain))
+    end
+
+    -- 11) 网络所有权
+    if prev.netOwner and not cur.netOwner then D(2, "网络所有权丢失")
+    elseif (not prev.netOwner) and cur.netOwner then A(1, "获得网络所有权") end
+
+    -- 12) 坐标（同一只才有意义；只下落算坠落，不判活）
+    local dv = cur.pos - prev.pos
+    local horiz = math.sqrt(dv.X * dv.X + dv.Z * dv.Z)
+    local gap = math.max(cur.t - prev.t, 0.05)
+    if horiz > 1 then
+        A(2, string.format("位移%.1f/%.1fs", horiz, gap))
+    elseif dv.Y < -1.5 and horiz <= 1 then
+        D(1, string.format("仅下落%.1f(坠落)", -dv.Y))
+    end
+
+    if cur.isPuppet then
+        r.verdict = "puppet"
+        r.conf = 100
+        return r
+    end
+
+    local total = r.dead + r.alive
+    r.conf = (total > 0) and math.floor(100 * math.max(r.dead, r.alive) / total) or 0
+    if r.dead >= LEARN_DEAD_MIN and r.dead > r.alive and r.conf >= LEARN_CONF_MIN then
+        r.verdict = "dead"
+    elseif r.alive >= LEARN_ALIVE_MIN and r.alive > r.dead and r.conf >= LEARN_CONF_MIN then
+        r.verdict = "alive"
+    else
+        r.verdict = "unknown"
+    end
+    return r
+end
+
+-- 记录一次：只与「同一只」的上一次探测对比
+local function learnProbeOnce(model)
+    if not model or not model.Parent then return false, "没有可记录的生物，先对准一只" end
+    local cur = deepProbe(model)
+    if not cur then return false, "采样失败" end
+    learnLastProbe = cur
+
+    local h = probeHist[model]
+    if not h then h = {n = 0}; probeHist[model] = h end
+    local prev = h.last
+    h.last = cur
+    h.n = h.n + 1
+
+    if not prev then
+        learnStore[cur.key] = {kinds = cur.classKinds, parts = cur.partCount, n = (learnStore[cur.key] and learnStore[cur.key].n or 0) + 1}
+        if learnRefresh then learnRefresh() end
+        return true, string.format("基线#1 %s 部件%d 类%d种 %s → 再记同一只一次即可判定", cur.name, cur.partCount, cur.classKinds, cur.kind)
+    end
+
+    local gap = cur.t - prev.t
+    if gap < LEARN_MIN_GAP then
+        if learnRefresh then learnRefresh() end
+        return true, string.format("间隔太短 %.2fs（需≥%.1fs），本次不参与判定", gap, LEARN_MIN_GAP)
+    end
+
+    local dv = diffProbe(prev, cur)
+    cur.diff = dv
+    local brief = (#dv.hits > 0) and table.concat(dv.hits, " │ ") or "无变化"
+    local e = corpseCandidateByModel[model]
+
+    if dv.verdict == "dead" then
+        if not e then
+            e = {model = model, key = cur.key, name = cur.name, hits = 0, selected = true}
+            corpseCandidateByModel[model] = e
+            table.insert(corpseCandidates, e)
+        end
+        e.hits = (e.hits or 0) + 1
+        e.conf = dv.conf
+        e.verdict = "尸体"
+        e.score = dv.dead - dv.alive
+        e.reason = brief
+        e.t = cur.t
+        if corpseMarkOn then corpseMarked[model] = true end
+    elseif dv.verdict == "alive" then
+        if e then
+            for i = #corpseCandidates, 1, -1 do
+                if corpseCandidates[i] == e then table.remove(corpseCandidates, i) end
+            end
+            corpseCandidateByModel[model] = nil
+            corpseMarked[model] = nil
+        end
+    elseif dv.verdict == "puppet" then
+        puppetSeen[model] = true
+        if e then
+            for i = #corpseCandidates, 1, -1 do
+                if corpseCandidates[i] == e then table.remove(corpseCandidates, i) end
+            end
+            corpseCandidateByModel[model] = nil
+            corpseMarked[model] = nil
+        end
+    end
+
+    if learnRefresh then learnRefresh() end
+
+    local tag = "不确定"
+    if dv.verdict == "dead" then tag = "尸体"
+    elseif dv.verdict == "alive" then tag = "活物"
+    elseif dv.verdict == "puppet" then tag = "木偶" end
+    return true, string.format("%s %d%% │ %s", tag, dv.conf, brief)
+end
+
+-- 把候选列表按「勾选」状态加载成尸体标记
+local function learnApplyMarks()
+    corpseMarked = setmetatable({}, {__mode = "k"})
+    if not corpseMarkOn then return 0 end
+    local n = 0
+    for _, e in ipairs(corpseCandidates) do
+        if e.selected and e.model and e.model.Parent then
+            corpseMarked[e.model] = true
+            n = n + 1
+        end
+    end
+    return n
+end
+
+local function learnClearAll()
+    corpseCandidates = {}
+    corpseCandidateByModel = setmetatable({}, {__mode = "k"})
+    corpseMarked = setmetatable({}, {__mode = "k"})
+    corpseMarkOn = false
+    puppetSeen = setmetatable({}, {__mode = "k"})
+    if learnRefresh then learnRefresh() end
+end
+
+-- 全量重置（清理缓存 / 退出脚本时调用）
+local function learnReset()
+    learnStore = {}
+    corpseCandidates = {}
+    corpseCandidateByModel = setmetatable({}, {__mode = "k"})
+    corpseMarked = setmetatable({}, {__mode = "k"})
+    corpseMarkOn = false
+    puppetSeen = setmetatable({}, {__mode = "k"})
+    probeHist = setmetatable({}, {__mode = "k"})
+    learnLocked = nil
+    learnLastProbe = nil
+    if learnRefresh then learnRefresh() end
+end
+
+-- 把一次探测文本化（既是导出内容，也是 UI 明细）
+local function buildProbeDump(p)
+    if not p then return "(还没有探测数据)" end
+    local L = {}
+    local function put(s) table.insert(L, s) end
+    put("=== 次元斩 深层探测快照 ===")
+    put(string.format("时间: %s (%.2fs)", os.date("%H:%M:%S"), p.t))
+    put("实例: " .. p.name .. "  [类型签名 " .. p.key .. "]")
+    put("父链: " .. p.chain)
+    put("分类: " .. p.kind)
+    put(string.format("部件: %d 个  全锚定=%s  最清晰透明度=%.2f  最糊=%.2f", p.partCount, tostring(p.anchoredAll), p.minT, p.maxT))
+    put(string.format("骨骼Motor6D: %d  Attachment: %d  GUI: %d  声音: %d  动画: %d", p.motorCount, p.attachmentCount, p.guiCount, p.soundCount, p.animCount))
+    put("Humanoid: " .. (p.humState and (tostring(p.humState) .. "  血 " .. string.format("%.1f/%.1f", p.humHealth, p.humMax) .. "  输入 " .. string.format("%.2f", p.moveDir)) or "无"))
+    put(string.format("水平速度: %.2f   网络所有权: %s", p.speed, tostring(p.netOwner)))
+    local tagTxt = #p.tags > 0 and table.concat(p.tags, ",") or "-"
+    put("标签: " .. tagTxt)
+    local attrTxt = {}
+    for k, v in pairs(p.attrs) do table.insert(attrTxt, k .. "=" .. v) end
+    put("属性: " .. ((#attrTxt > 0) and table.concat(attrTxt, ", ") or "-"))
+    local valTxt = {}
+    for k, v in pairs(p.values) do table.insert(valTxt, k .. "=" .. v) end
+    put("值对象ValueBase: " .. ((#valTxt > 0) and table.concat(valTxt, ", ") or "-"))
+    if p.animCount > 0 then put("播放中的动画: " .. table.concat(p.anims, ", ")) end
+    if p.soundCount > 0 then put("播放中的声音: " .. ((#p.sounds > 0) and table.concat(p.sounds, ", ") or "(静音)")) end
+    if p.guiCount > 0 then
+        local g = {}
+        for i = 1, math.min(#p.guis, 12) do
+            local gd = p.guis[i]
+            table.insert(g, string.format("%s[%s] vis=%s%s", gd.name, gd.cls, tostring(gd.vis), gd.text and (" text=\"" .. tostring(gd.text) .. "\"") or ""))
+        end
+        put("GUI明细: " .. table.concat(g, " ; "))
+    end
+    local cls = {}
+    for k, v in pairs(p.classCount) do table.insert(cls, k .. "×" .. v) end
+    put("类统计: " .. table.concat(cls, ", "))
+    put("--- 部件明细(前40) ---")
+    for i = 1, math.min(#p.parts, 40) do
+        local pt = p.parts[i]
+        put(string.format("%s [%s] t=%.2f r=%.2f mat=%s col=%s size=%s anch=%s collide=%s touch=%s rel=(%.2f,%.2f,%.2f) spd=%.2f",
+            pt.name, pt.cls, pt.t, pt.r, tostring(pt.mat), pt.col, tostring(pt.size), tostring(pt.anch), tostring(pt.collide), tostring(pt.touch), pt.rel.X, pt.rel.Y, pt.rel.Z, pt.spd))
+    end
+    if p.diff then
+        put("--- 本次对比 ---")
+        put(string.format("结论: %s  置信度%d%%  死亡分%d  活跃分%d", tostring(p.diff.verdict), p.diff.conf, p.diff.dead, p.diff.alive))
+        if #p.diff.hits > 0 then put("命中信号: " .. table.concat(p.diff.hits, " │ ")) end
+        if #p.diff.changed > 0 then put("字段变化: " .. table.concat(p.diff.changed, " │ ")) end
+    end
+    return table.concat(L, "\n")
+end
+
+-- 导出：写到自己能读的本机目录，同时窗口内可复制
+local function learnExport()
+    local model = learnPickMob()
+    local p = model and deepProbe(model) or learnLastProbe
+    if not p then return false, "还没有探测数据" end
+    local txt = buildProbeDump(p)
+    local saved = nil
+    local ok = pcall(function()
+        if writefile then
+            writefile("次元斩_learn_dump.txt", txt)
+            saved = "次元斩_learn_dump.txt"
+        end
+    end)
+    if learnDumpGui and learnDumpGui:FindFirstChild("DumpBox") then
+        learnDumpGui.DumpBox.Text = txt
+    end
+    return true, saved and ("已写入 " .. saved) or "已在窗口显示（可长按复制）"
+end
+
+-- 探测明细窗（可复制文本）
+local function openDumpWindow()
+    if learnDumpGui and learnDumpGui.Parent then
+        learnDumpGui.Enabled = true
+        return
+    end
+    local dlg = Instance.new("ScreenGui")
+    dlg.Name = "LearnDumpWindow"
+    dlg.DisplayOrder = 1006
+    dlg.IgnoreGuiInset = true
+    dlg.Parent = _guiParent
+    learnDumpGui = dlg
+
+    local vpS = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    local w = math.min(320, math.max(240, vpS.X - 20))
+    local hh = math.min(420, vpS.Y - 60)
+    if hh < 200 then hh = math.max(150, vpS.Y - 20) end
+
+    local bg = Instance.new("Frame")
+    bg.AnchorPoint = Vector2.new(0.5, 0.5)
+    bg.Size = UDim2.new(0, w, 0, hh)
+    bg.Position = UDim2.new(0.5, 0, 0.5, 0)
+    bg.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+    bg.BorderSizePixel = 0
+    bg.Parent = dlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
+    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(150, 210, 255); bs.Parent = bg
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 0, 20)
+    title.Position = UDim2.new(0, 10, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "📋 深层探测 / 导出"
+    title.TextColor3 = Color3.fromRGB(200, 230, 255)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = bg
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 22, 0, 22)
+    closeBtn.Position = UDim2.new(1, -28, 0, 4)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Parent = bg
+    local clc = Instance.new("UICorner"); clc.CornerRadius = UDim.new(0, 4); clc.Parent = closeBtn
+    closeBtn.MouseButton1Click:Connect(function() dlg.Enabled = false end)
+
+    local copyBtn = Instance.new("TextButton")
+    copyBtn.Size = UDim2.new(0, 66, 0, 20)
+    copyBtn.Position = UDim2.new(0, 10, 0, 26)
+    copyBtn.BackgroundColor3 = Color3.fromRGB(60, 130, 100)
+    copyBtn.Text = "复制文本"
+    copyBtn.TextColor3 = Color3.new(1, 1, 1)
+    copyBtn.Font = Enum.Font.GothamBold
+    copyBtn.TextSize = 9
+    copyBtn.Parent = bg
+    local cbc = Instance.new("UICorner"); cbc.CornerRadius = UDim.new(0, 4); cbc.Parent = copyBtn
+
+    local saveBtn = Instance.new("TextButton")
+    saveBtn.Size = UDim2.new(0, 86, 0, 20)
+    saveBtn.Position = UDim2.new(0, 82, 0, 26)
+    saveBtn.BackgroundColor3 = Color3.fromRGB(70, 110, 160)
+    saveBtn.Text = "写入本机文件"
+    saveBtn.TextColor3 = Color3.new(1, 1, 1)
+    saveBtn.Font = Enum.Font.GothamBold
+    saveBtn.TextSize = 9
+    saveBtn.Parent = bg
+    local sbc = Instance.new("UICorner"); sbc.CornerRadius = UDim.new(0, 4); sbc.Parent = saveBtn
+
+    local box = Instance.new("TextBox")
+    box.Name = "DumpBox"
+    box.Size = UDim2.new(1, -20, 1, -58)
+    box.Position = UDim2.new(0, 10, 0, 50)
+    box.BackgroundColor3 = Color3.fromRGB(12, 14, 18)
+    box.TextColor3 = Color3.fromRGB(200, 225, 240)
+    box.Font = Enum.Font.Code
+    box.TextSize = 8
+    box.TextWrapped = true
+    box.MultiLine = true
+    box.ClearTextOnFocus = false
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.TextYAlignment = Enum.TextYAlignment.Top
+    box.Text = buildProbeDump(learnLastProbe)
+    box.Parent = bg
+    local tbc = Instance.new("UICorner"); tbc.CornerRadius = UDim.new(0, 4); tbc.Parent = box
+
+    copyBtn.MouseButton1Click:Connect(function()
+        local ok = pcall(function()
+            if setclipboard then setclipboard(box.Text) end
+        end)
+        copyBtn.Text = ok and "已复制" or "复制失败"
+        task.delay(1, function() if copyBtn.Parent then copyBtn.Text = "复制文本" end end)
+    end)
+    saveBtn.MouseButton1Click:Connect(function()
+        local ok, msg = learnExport()
+        saveBtn.Text = ok and "已写入" or "失败"
+        task.delay(1.2, function() if saveBtn.Parent then saveBtn.Text = "写入本机文件" end end)
+        updateStatus("导出: " .. tostring(msg), ok)
+    end)
+end
+
+-- 可拖动的记录悬浮窗：点一下 = 记录同一只一次
+local function learnSetFloat(on)
+    learnFloatOn = on
+    if on then
+        if not learnFloatGui then
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "LearnFloat"
+            gui.DisplayOrder = 1010
+            gui.ResetOnSpawn = false
+            gui.IgnoreGuiInset = true
+            gui.Parent = _guiParent
+
+            local f = Instance.new("TextButton")
+            f.Name = "RecordBtn"
+            f.Size = UDim2.new(0, 84, 0, 30)
+            f.Position = UDim2.new(0, 30, 0.45, 0)
+            f.BackgroundColor3 = Color3.fromRGB(45, 110, 70)
+            f.Text = "🧠 记录"
+            f.TextColor3 = Color3.new(1, 1, 1)
+            f.Font = Enum.Font.GothamBold
+            f.TextSize = 11
+            f.AutoButtonColor = false
+            f.Parent = gui
+            local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 15); fc.Parent = f
+            local fs = Instance.new("UIStroke"); fs.Color = Color3.fromRGB(160, 255, 200); fs.Parent = f
+
+            local dragging, dragStart, startPos, moved = false, nil, nil, false
+            f.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = true; dragStart = input.Position; startPos = f.Position; moved = false
+                end
+            end)
+            UserInputService.InputChanged:Connect(function(input)
+                if not dragging or not dragStart then return end
+                if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                    local delta = input.Position - dragStart
+                    if math.abs(delta.X) > 6 or math.abs(delta.Y) > 6 then moved = true end
+                    if moved then
+                        f.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+                    end
+                end
+            end)
+            UserInputService.InputEnded:Connect(function(input)
+                if not dragging then return end
+                if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = false; dragStart = nil
+                    if not moved then
+                        local target = learnLocked
+                        if not (target and target.Parent) then target = learnPickMob() end
+                        if target then learnLocked = target end
+                        local ok, msg = learnProbeOnce(target)
+                        updateStatus("学习: " .. tostring(msg), ok)
+                    end
+                end
+            end)
+
+            learnFloatGui = gui
+        end
+        learnFloatGui.Enabled = true
+    elseif learnFloatGui then
+        learnFloatGui.Enabled = false
+    end
+end
+
+-- 自动学习（默认关）：锁定同一只，每 1.5 秒采一次
+local function learnSetAuto(on)
+    learnAutoOn = on
+    if on then
+        task.spawn(function()
+            while learnAutoOn do
+                if not (learnLocked and learnLocked.Parent) then
+                    local m = learnPickMob()
+                    if m then
+                        learnLocked = m
+                        updateStatus("学习(自动): 锁定 " .. m.Name .. "，开始累积基线")
+                    end
+                end
+                if learnLocked and learnLocked.Parent then
+                    local ok, msg = learnProbeOnce(learnLocked)
+                    if ok then updateStatus("学习(锁定 " .. learnLocked.Name .. "): " .. tostring(msg)) end
+                    local e = corpseCandidateByModel[learnLocked]
+                    if e and e.conf and e.conf >= LEARN_CONF_MIN then
+                        learnLocked = nil   -- 已判定，换下一只
+                    end
+                end
+                task.wait(1.5)
+            end
+        end)
+    else
+        learnLocked = nil
+    end
+end
+
+-- 学习窗口：记录 / 悬浮窗 / 自动学习(锁定) / 探测导出 / 尸体标记 / 一键清理 / 候选列表
+openLearnWindow = function()
+    local dlg = Instance.new("ScreenGui")
+    dlg.Name = "LearnWindow"
+    dlg.DisplayOrder = 1004
+    dlg.IgnoreGuiInset = true
+    dlg.Parent = _guiParent
+
+    local vpS = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    local lw = math.min(300, math.max(240, vpS.X - 20))
+    local lh = math.min(400, vpS.Y - 72)
+    if lh < 240 then lh = math.max(180, vpS.Y - 24) end
+
+    local bg = Instance.new("ScrollingFrame")
+    bg.AnchorPoint = Vector2.new(0.5, 0.5)
+    bg.Size = UDim2.new(0, lw, 0, lh)
+    bg.Position = UDim2.new(0.5, 0, 0.5, 0)
+    bg.BackgroundColor3 = Color3.fromRGB(20, 26, 24)
+    bg.BorderSizePixel = 0
+    bg.ScrollBarThickness = 3
+    bg.CanvasSize = UDim2.new(0, 0, 0, 0)
+    bg.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    bg.ScrollingDirection = Enum.ScrollingDirection.Y
+    bg.Parent = dlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
+    local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(120, 255, 170); bs.Parent = bg
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 0, 20)
+    title.Position = UDim2.new(0, 10, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "🧠 深层探测 / 尸体学习"
+    title.TextColor3 = Color3.fromRGB(190, 255, 215)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = bg
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 22, 0, 22)
+    closeBtn.Position = UDim2.new(1, -30, 0, 4)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    closeBtn.Text = "X"; closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Parent = bg
+    local clc = Instance.new("UICorner"); clc.CornerRadius = UDim.new(0, 4); clc.Parent = closeBtn
+    closeBtn.MouseButton1Click:Connect(function()
+        learnRefresh = nil
+        dlg:Destroy()
+    end)
+
+    local function mkLearnBtn(text, x, yy, bgc, onClick)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.5, -10, 0, 22)
+        b.Position = UDim2.new(x, 6, 0, yy)
+        b.BackgroundColor3 = bgc
+        b.Text = text; b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold; b.TextSize = 10
+        b.Parent = bg
+        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = b
+        b.MouseButton1Click:Connect(onClick)
+        return b
+    end
+
+    local stateLbl = Instance.new("TextLabel")
+    stateLbl.Size = UDim2.new(1, -20, 0, 38)
+    stateLbl.Position = UDim2.new(0, 10, 0, 102)
+    stateLbl.BackgroundTransparency = 1
+    stateLbl.Text = "对准一只 → 记录一次建基线 → 同一只再记一次出结论（间隔≥0.3s）"
+    stateLbl.TextColor3 = Color3.fromRGB(160, 235, 190)
+    stateLbl.Font = Enum.Font.Code; stateLbl.TextSize = 9
+    stateLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stateLbl.TextWrapped = true
+    stateLbl.Parent = bg
+
+    local summaryLbl = Instance.new("TextLabel")
+    summaryLbl.Size = UDim2.new(1, -20, 0, 84)
+    summaryLbl.Position = UDim2.new(0, 10, 0, 144)
+    summaryLbl.BackgroundColor3 = Color3.fromRGB(14, 20, 18)
+    summaryLbl.BackgroundTransparency = 0.25
+    summaryLbl.Text = "(还没有探测)"
+    summaryLbl.TextColor3 = Color3.fromRGB(180, 215, 200)
+    summaryLbl.Font = Enum.Font.Code; summaryLbl.TextSize = 8
+    summaryLbl.TextXAlignment = Enum.TextXAlignment.Left
+    summaryLbl.TextYAlignment = Enum.TextYAlignment.Top
+    summaryLbl.TextWrapped = true
+    summaryLbl.Parent = bg
+    local smc = Instance.new("UICorner"); smc.CornerRadius = UDim.new(0, 4); smc.Parent = summaryLbl
+
+    local recBtn, floatBtn, autoBtn, dumpBtn, markBtn, clearBtn
+
+    local listTitle = Instance.new("TextLabel")
+    listTitle.Size = UDim2.new(1, -20, 0, 14)
+    listTitle.Position = UDim2.new(0, 10, 0, 232)
+    listTitle.BackgroundTransparency = 1
+    listTitle.Text = "候选尸体"
+    listTitle.TextColor3 = Color3.fromRGB(180, 220, 195)
+    listTitle.Font = Enum.Font.GothamBold
+    listTitle.TextSize = 9
+    listTitle.TextXAlignment = Enum.TextXAlignment.Left
+    listTitle.Parent = bg
+
+    local rowObjs = {}
+    learnRefresh = function()
+        for _, o in ipairs(rowObjs) do
+            if o and o.Parent then o:Destroy() end
+        end
+        rowObjs = {}
+
+        -- 已销毁的条目自动剔除
+        for i = #corpseCandidates, 1, -1 do
+            local e = corpseCandidates[i]
+            if not e.model or not e.model.Parent then
+                corpseCandidateByModel[e.model] = nil
+                table.remove(corpseCandidates, i)
+            end
+        end
+
+        -- 探测摘要
+        local p = learnLastProbe
+        if p then
+            local lines = {}
+            table.insert(lines, string.format("%s  [%s]", p.name, p.key))
+            table.insert(lines, string.format("分类: %s", p.kind))
+            table.insert(lines, string.format("部件%d 全锚定%s 最清晰%.2f", p.partCount, tostring(p.anchoredAll), p.minT))
+            local animTxt = (p.animCount > 0) and table.concat(p.anims, ",") or "无"
+            table.insert(lines, string.format("动画: %s", animTxt))
+            table.insert(lines, string.format("声音%d GUI%d 骨骼%d 速度%.1f 网络:%s", p.soundCount, p.guiCount, p.motorCount, p.speed, tostring(p.netOwner)))
+            if p.diff then
+                table.insert(lines, string.format("上次对比: %s %d%%  (尸%d/活%d)", tostring(p.diff.verdict), p.diff.conf, p.diff.dead, p.diff.alive))
+            end
+            summaryLbl.Text = table.concat(lines, "\n")
+        else
+            summaryLbl.Text = "(还没有探测)"
+        end
+
+        local sel = 0
+        for _, e in ipairs(corpseCandidates) do if e.selected then sel = sel + 1 end end
+        listTitle.Text = "候选尸体 (" .. #corpseCandidates .. " 条, 勾选 " .. sel .. ")"
+        if markBtn then
+            markBtn.Text = corpseMarkOn and ("🚫 尸体标记: 开(" .. sel .. ")") or "🚫 尸体标记: 关"
+            markBtn.BackgroundColor3 = corpseMarkOn and Color3.fromRGB(60, 160, 90) or Color3.fromRGB(55, 58, 70)
+        end
+
+        local yy = 250
+        if #corpseCandidates == 0 then
+            local tip = Instance.new("TextLabel")
+            tip.Size = UDim2.new(1, -20, 0, 46)
+            tip.Position = UDim2.new(0, 10, 0, yy)
+            tip.BackgroundTransparency = 1
+            tip.Text = "还没有候选。做法：对准一只怪记录一次(建基线)，等它变成尸体后再记录一次，就会给出「尸体 + 置信度」。"
+            tip.TextColor3 = Color3.fromRGB(150, 160, 170)
+            tip.Font = Enum.Font.Gotham
+            tip.TextSize = 9
+            tip.TextWrapped = true
+            tip.TextXAlignment = Enum.TextXAlignment.Left
+            tip.Parent = bg
+            table.insert(rowObjs, tip)
+            return
+        end
+
+        for i, e in ipairs(corpseCandidates) do
+            local row = Instance.new("TextButton")
+            row.Size = UDim2.new(1, -20, 0, 46)
+            row.Position = UDim2.new(0, 10, 0, yy)
+            row.BackgroundColor3 = e.selected and Color3.fromRGB(45, 80, 60) or Color3.fromRGB(38, 42, 48)
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.Parent = bg
+            local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 4); rc.Parent = row
+            table.insert(rowObjs, row)
+
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Size = UDim2.new(1, -70, 0, 15)
+            nameLbl.Position = UDim2.new(0, 6, 0, 1)
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.Text = (e.selected and "☑ " or "☐ ") .. i .. ". " .. tostring(e.name or e.key) .. "  命中" .. tostring(e.hits) .. "次"
+            nameLbl.TextColor3 = Color3.fromRGB(210, 240, 220)
+            nameLbl.Font = Enum.Font.Gotham; nameLbl.TextSize = 10
+            nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            nameLbl.Parent = row
+
+            local tagLbl = Instance.new("TextLabel")
+            tagLbl.Size = UDim2.new(1, -70, 0, 14)
+            tagLbl.Position = UDim2.new(0, 6, 0, 16)
+            tagLbl.BackgroundTransparency = 1
+            tagLbl.Text = string.format("%s · 置信度%d%% · 分%d", tostring(e.verdict or "尸体"), tonumber(e.conf) or 0, tonumber(e.score) or 0)
+            tagLbl.TextColor3 = Color3.fromRGB(255, 205, 150)
+            tagLbl.Font = Enum.Font.Code; tagLbl.TextSize = 8
+            tagLbl.TextXAlignment = Enum.TextXAlignment.Left
+            tagLbl.Parent = row
+
+            local reasonLbl = Instance.new("TextLabel")
+            reasonLbl.Size = UDim2.new(1, -70, 0, 14)
+            reasonLbl.Position = UDim2.new(0, 6, 0, 30)
+            reasonLbl.BackgroundTransparency = 1
+            reasonLbl.Text = tostring(e.reason or "")
+            reasonLbl.TextColor3 = Color3.fromRGB(165, 205, 180)
+            reasonLbl.Font = Enum.Font.Code; reasonLbl.TextSize = 8
+            reasonLbl.TextXAlignment = Enum.TextXAlignment.Left
+            reasonLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            reasonLbl.Parent = row
+
+            local delBtn = Instance.new("TextButton")
+            delBtn.Size = UDim2.new(0, 44, 0, 22)
+            delBtn.Position = UDim2.new(1, -50, 0, 12)
+            delBtn.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
+            delBtn.Text = "移除"; delBtn.TextColor3 = Color3.new(1, 1, 1)
+            delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 9
+            delBtn.Parent = row
+            local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(0, 3); dc.Parent = delBtn
+
+            row.MouseButton1Click:Connect(function()
+                e.selected = not e.selected
+                if corpseMarkOn then
+                    if e.selected and e.model and e.model.Parent then
+                        corpseMarked[e.model] = true
+                    elseif e.model then
+                        corpseMarked[e.model] = nil
+                    end
+                end
+                if learnRefresh then learnRefresh() end
+            end)
+
+            delBtn.MouseButton1Click:Connect(function()
+                corpseCandidateByModel[e.model] = nil
+                corpseMarked[e.model] = nil
+                for k = #corpseCandidates, 1, -1 do
+                    if corpseCandidates[k] == e then table.remove(corpseCandidates, k) end
+                end
+                if learnRefresh then learnRefresh() end
+            end)
+
+            yy = yy + 50
+        end
+    end
+
+    recBtn = mkLearnBtn("📌 记录当前目标", 0, 28, Color3.fromRGB(70, 130, 180), function()
+        local mob = learnPickMob()
+        if mob then learnLocked = mob end
+        local ok, msg = learnProbeOnce(mob)
+        stateLbl.Text = "状态: " .. tostring(msg)
+        stateLbl.TextColor3 = ok and Color3.fromRGB(160, 235, 190) or Color3.fromRGB(255, 150, 150)
+    end)
+
+    floatBtn = mkLearnBtn("🧠 悬浮窗: 关", 0.5, 28, Color3.fromRGB(55, 58, 70), function()
+        learnSetFloat(not learnFloatOn)
+        floatBtn.Text = learnFloatOn and "🧠 悬浮窗: 开" or "🧠 悬浮窗: 关"
+        floatBtn.BackgroundColor3 = learnFloatOn and Color3.fromRGB(60, 160, 90) or Color3.fromRGB(55, 58, 70)
+        stateLbl.Text = learnFloatOn and "悬浮窗已开：拖到顺手位置，点一下记录同一只一次" or "悬浮窗已关"
+    end)
+
+    autoBtn = mkLearnBtn("🤖 自动学习: 关", 0, 52, Color3.fromRGB(55, 58, 70), function()
+        learnSetAuto(not learnAutoOn)
+        autoBtn.Text = learnAutoOn and "🤖 自动学习: 开" or "🤖 自动学习: 关"
+        autoBtn.BackgroundColor3 = learnAutoOn and Color3.fromRGB(60, 160, 90) or Color3.fromRGB(55, 58, 70)
+        stateLbl.Text = learnAutoOn and "自动学习中：锁定同一只，每 1.5 秒采一次" or "自动学习已关（默认手动）"
+    end)
+
+    dumpBtn = mkLearnBtn("📋 探测/导出", 0.5, 52, Color3.fromRGB(70, 110, 160), function()
+        local mob = learnPickMob()
+        if mob then
+            learnLastProbe = deepProbe(mob)
+            if learnRefresh then learnRefresh() end
+        end
+        openDumpWindow()
+        stateLbl.Text = "已打开探测明细，可复制或写入本机文件"
+    end)
+
+    markBtn = mkLearnBtn("🚫 尸体标记: 关", 0, 76, Color3.fromRGB(55, 58, 70), function()
+        corpseMarkOn = not corpseMarkOn
+        local n = learnApplyMarks()
+        if learnRefresh then learnRefresh() end
+        stateLbl.Text = corpseMarkOn
+            and ("已加载 " .. n .. " 条尸体标记：这些目标不会再被瞄准/传送")
+            or "尸体标记已关闭：不再屏蔽任何目标"
+        stateLbl.TextColor3 = corpseMarkOn and Color3.fromRGB(255, 210, 150) or Color3.fromRGB(160, 235, 190)
+    end)
+
+    clearBtn = mkLearnBtn("🧹 一键清理列表与标记", 0.5, 76, Color3.fromRGB(150, 80, 80), function()
+        learnClearAll()
+        stateLbl.Text = "已清空候选列表与所有尸体标记"
+        stateLbl.TextColor3 = Color3.fromRGB(160, 235, 190)
+    end)
+
+    learnRefresh()
+    updateStatus("状态: 深层探测学习窗口已打开")
+end
+
 -- ========== 瞄准设置窗口（长按 相机面朝 按钮） ==========
 openAimWindow = function()
     local dlg = Instance.new("ScreenGui")
     dlg.Name = "AimWindow"
     dlg.DisplayOrder = 1003
+    dlg.IgnoreGuiInset = true
     dlg.Parent = _guiParent
 
-    local bg = Instance.new("Frame")
-    bg.Size = UDim2.new(0, 262, 0, 404)
-    bg.Position = UDim2.new(0.5, -131, 0.5, -202)
+    -- 【自适应】面板尺寸按屏幕夹紧（不再溢出屏幕）；内容超出时整窗可纵向滚动
+    local vpS = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    local awW = math.min(262, math.max(200, vpS.X - 20))
+    local awH = math.min(404, vpS.Y - 72)
+    if awH < 240 then awH = math.max(180, vpS.Y - 24) end
+
+    local bg = Instance.new("ScrollingFrame")
+    bg.AnchorPoint = Vector2.new(0.5, 0.5)
+    bg.Size = UDim2.new(0, awW, 0, awH)
+    bg.Position = UDim2.new(0.5, 0, 0.5, 0)
     bg.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+    bg.BorderSizePixel = 0
+    bg.ScrollBarThickness = 3
+    bg.CanvasSize = UDim2.new(0, 0, 0, 0)
+    bg.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    bg.ScrollingDirection = Enum.ScrollingDirection.Y
     bg.Parent = dlg
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
     local bs = Instance.new("UIStroke"); bs.Color = Color3.fromRGB(100, 200, 255); bs.Parent = bg
@@ -1024,7 +2047,7 @@ openAimWindow = function()
     rBox.Parent = bg
     local rbc = Instance.new("UICorner"); rbc.CornerRadius = UDim.new(0, 4); rbc.Parent = rBox
     rBox.FocusLost:Connect(function()
-        local v = tonumber(rBox.Text) or 180
+        local v = tonumber(rBox.Text) or 100
         if v < 40 then v = 40 end
         if v > 800 then v = 800 end
         CONFIG.spotRadius = v
@@ -1078,7 +2101,7 @@ openAimWindow = function()
     listTitle.Parent = bg
 
     local scroll = Instance.new("ScrollingFrame")
-    scroll.Size = UDim2.new(1, -20, 0, 190)
+    scroll.Size = UDim2.new(1, -20, 0, 160)
     scroll.Position = UDim2.new(0, 10, 0, 204)
     scroll.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
     scroll.BorderSizePixel = 0
@@ -1089,6 +2112,13 @@ openAimWindow = function()
     local sc = Instance.new("UICorner"); sc.CornerRadius = UDim.new(0, 5); sc.Parent = scroll
     local layout = Instance.new("UIListLayout")
     layout.Padding = UDim.new(0, 3); layout.Parent = scroll
+
+    -- 【入口】生物学习 / 尸体记录（对比结论只进候选列表，需手动加载才生效）
+    local learnEntryBtn = mkBtn("🧠 生物学习 / 尸体记录", 0, 370, false, function()
+        dlg:Destroy()
+        if openLearnWindow then openLearnWindow() end
+    end)
+    learnEntryBtn.Size = UDim2.new(1, -12, 0, 22)
 
     local mob = getMobUnderCrosshair()
     if not mob then
@@ -1540,6 +2570,8 @@ clearCacheBtn.MouseButton1Click:Connect(function()
     deadMobs = setmetatable({}, {__mode = "k"})
     seenHealthBar = setmetatable({}, {__mode = "k"})
     fadeBase = setmetatable({}, {__mode = "k"})
+    -- 学习数据一并清空（探测历史 + 候选列表 + 生效中的尸体标记）
+    learnReset()
     updateStatus("状态: 缓存及学习特征已清理")
     clearCacheBtn.Text = "已清理!"
     task.delay(1, function() if clearCacheBtn.Parent then clearCacheBtn.Text = "🧹 清理缓存" end end)
@@ -2018,6 +3050,18 @@ exitBtn.MouseButton1Click:Connect(function()
     pendingMobs = {}
     mobNotes = {}
     returnData = nil
+    learnAutoOn = false
+    learnFloatOn = false
+    learnRefresh = nil
+    learnReset()
+    if learnFloatGui then
+        pcall(function() learnFloatGui:Destroy() end)
+        learnFloatGui = nil
+    end
+    if learnDumpGui then
+        pcall(function() learnDumpGui:Destroy() end)
+        learnDumpGui = nil
+    end
     
     if returnEnabled then doReturn() end
     screenGui:Destroy()
