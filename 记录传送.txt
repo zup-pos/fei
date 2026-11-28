@@ -9,7 +9,7 @@ if _guiParent:FindFirstChild("TeleportToolUI") then _guiParent.TeleportToolUI:De
 
 -- ========== 全局状态 ==========
 local CONFIG = {
-    offsetY = 5,       -- 默认传送到中心偏上 5 格
+    offsetY = 6,       -- 【修改】默认传送到中心偏上 6 格
     keepFrozen = false -- 【修改】默认关闭冻结
 }
 local targetList = {}
@@ -129,11 +129,23 @@ local yBox = Instance.new("TextBox")
 yBox.Size = UDim2.new(0, 30, 0, 20); yBox.Position = UDim2.new(0, 35, 0, 4)
 yBox.BackgroundColor3 = Color3.fromRGB(50, 55, 65); yBox.Text = tostring(CONFIG.offsetY)
 yBox.TextColor3 = Color3.new(1, 1, 1); yBox.Font = Enum.Font.Code; yBox.TextSize = 11
+yBox.ClearTextOnFocus = false -- 【修改】确保点击时不清空文本
 yBox.Parent = configFrame
 local ybc = Instance.new("UICorner"); ybc.CornerRadius = UDim.new(0, 4); ybc.Parent = yBox
 
+-- 【修改】防秒退并保留数字
+yBox.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        task.defer(function()
+            if yBox and yBox.Parent then
+                pcall(function() yBox:CaptureFocus() end)
+            end
+        end)
+    end
+end)
+
 yBox.FocusLost:Connect(function()
-    CONFIG.offsetY = tonumber(yBox.Text) or 5
+    CONFIG.offsetY = tonumber(yBox.Text) or 6 -- 【修改】这里的兜底默认值也改成 6
     yBox.Text = tostring(CONFIG.offsetY)
 end)
 
