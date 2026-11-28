@@ -16,15 +16,19 @@ local CONFIG = {
     offsetZ = 0,
     maxDistance = 99999, 
     freezePlayer = false,
-    aimMode = "chest",
+    aimMode = "auto",
     aimPartName = nil,
     targetMode = "nearest",
     spotRadius = 100,
+    takeoverCam = false,
     scanMode = "global"
 }
 
 local isFiring = false
-local autoFaceEnabled = false 
+local autoFaceEnabled = false
+local camSavedType = nil      -- 接管相机前保存的 CameraType
+local CAM_DIST = 10           -- 接管模式下相机与角色的距离
+local CAM_HEIGHT = 3          -- 接管模式下相机高度 
 local aimMode = CONFIG.aimMode
 local aimPartName = nil
 local currentFaceTarget = nil
@@ -174,7 +178,7 @@ screenGui.Parent = _guiParent
 
 -- 【优化】整体高度压缩至 305，整体向上偏移
 local mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 230, 0, 305) 
+mainFrame.Size = UDim2.new(0, 230, 0, 322) 
 mainFrame.Position = UDim2.new(0.5, -115, 0.5, -152)
 mainFrame.BackgroundColor3 = Color3.fromRGB(25, 20, 30)
 mainFrame.BorderSizePixel = 0
@@ -309,6 +313,18 @@ statusText.Font = Enum.Font.Code; statusText.TextSize = 10
 statusText.TextXAlignment = Enum.TextXAlignment.Left; statusText.TextWrapped = true
 statusText.Parent = mainFrame
 
+-- 【定位】当前正在跟随/即将跟随的目标（不表示伤害，只表示定位）
+local targetText = Instance.new("TextLabel")
+targetText.Size = UDim2.new(1, -20, 0, 14)
+targetText.Position = UDim2.new(0, 10, 0, 257)
+targetText.BackgroundTransparency = 1
+targetText.Text = "定位: -"
+targetText.TextColor3 = Color3.fromRGB(150, 200, 255)
+targetText.Font = Enum.Font.Code; targetText.TextSize = 9
+targetText.TextXAlignment = Enum.TextXAlignment.Left
+targetText.TextTruncate = Enum.TextTruncate.AtEnd
+targetText.Parent = mainFrame
+
 -- 准星识别圈（只在准星目标模式下显示）
 local spotRing = Instance.new("Frame")
 spotRing.Name = "SpotRing"
@@ -334,7 +350,7 @@ local function updateSpotRing()
     spotRing.Visible = (CONFIG.targetMode == "crosshair") and autoFaceEnabled
 end
 
-local exitBtn = createBtn("❌ 停止并清理退出", 265, 24, Color3.fromRGB(180, 50, 50))
+local exitBtn = createBtn("❌ 停止并清理退出", 282, 24, Color3.fromRGB(180, 50, 50))
 
 -- 小悬浮窗
 local miniFrame = Instance.new("Frame")
@@ -656,11 +672,6 @@ local function isMobAlive(model)
     return true
 end
 
--- [修复] 只记录这一只怪，不再写全局 MobFingerprints（旧逻辑会把整类怪永久判死）
-local function learnDeathPattern(model)
-    if model then deadMobs[model] = true end
-end
-
 -- [修复] 强证据死亡判定：只有明确死亡信号才允许记死
 local function isMobDeadStrong(model)
     if not model or not model.Parent then return true end
@@ -704,6 +715,31 @@ local function isModelAliveRO(model)
     return hasVisible
 end
 
+-- [优化] 全脚本共用的目标候选表：只装活着的怪，0.5 秒重建一次，相机与各种扇描都复用
+local _afCandNext = 0
+local _afCands = {}
+
+local function refreshMobCandidates()
+    local char = player.Character
+    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
+    local list = {}
+    for _, obj in ipairs(container:GetChildren()) do
+        if obj:IsA("Model") and obj ~= char and not protectedMobs[obj] and isModelAliveRO(obj) then
+            table.insert(list, obj)
+        end
+    end
+    _afCands = list
+end
+
+local function getMobCandidates()
+    local now = tick()
+    if now >= _afCandNext then
+        _afCandNext = now + 0.5
+        refreshMobCandidates()
+    end
+    return _afCands
+end
+
 local function getMainPart(model)
     return model:FindFirstChild("HumanoidRootPart") 
         or model:FindFirstChild("Head") 
@@ -712,48 +748,6 @@ local function getMainPart(model)
         or model:FindFirstChild("LowerTorso")
         or model.PrimaryPart 
         or model:FindFirstChildWhichIsA("BasePart")
-end
-
--- 轻量存活判定（换目标扫描用，不做全 GetDescendants）
-local function isMobAliveFast(model)
-    if not model or not model.Parent then return false end
-    if model == player.Character then return false end
-    if deadMobs[model] then return false end
-
-    local parentName = string.lower(model.Parent.Name)
-    if parentName:find("debris") or parentName:find("corpse") or parentName:find("trash") then return false end
-    local lowerName = string.lower(model.Name)
-    if lowerName:find("dead") or lowerName:find("corpse") or lowerName:find("dying") then return false end
-
-    local humanoid = model:FindFirstChildOfClass("Humanoid")
-    if humanoid and humanoid.Health <= 0 then
-        deadMobs[model] = true
-        return false
-    end
-
-    local mainPart = getMainPart(model)
-    if not mainPart then
-        deadMobs[model] = true
-        return false
-    end
-    if mainPart.Transparency >= 0.85 then
-        deadMobs[model] = true
-        return false
-    end
-
-    if seenHealthBar[model] and not model:FindFirstChild("HealthBar") then
-        deadMobs[model] = true
-        return false
-    end
-
-    local sig = getMobSignature(model)
-    local rule = MobFingerprints[sig]
-    if rule == "NoHitbox" and not CollectionService:HasTag(model, "Hitbox") then return false end
-    if rule == "NoHealthBar" and not model:FindFirstChild("HealthBar") then return false end
-    if rule == "NoDress" and not model:FindFirstChild("Dress") then return false end
-    if rule == "NoRootPart" and not model:FindFirstChild("HumanoidRootPart") then return false end
-
-    return true
 end
 
 -- ========== 瞄准部位解析 ==========
@@ -822,24 +816,18 @@ local function getAimPart(model, fallbackPart)
     return part
 end
 
-local function getAimPoint(model, fallbackPart)
-    local p = getAimPart(model, fallbackPart)
-    return p and p.Position or nil
-end
-
 local function isValidDistance(myPos, targetPos)
     return (myPos - targetPos).Magnitude <= CONFIG.maxDistance
 end
 
 local function getScreenMobs()
     local mobs = {}
-    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
     local vp = camera.ViewportSize
     local char = player.Character
     local myPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
     
-    for _, obj in ipairs(container:GetChildren()) do
-        if obj:IsA("Model") and obj ~= char and not protectedMobs[obj] and isMobAlive(obj) then
+    for _, obj in ipairs(getMobCandidates()) do
+        if obj.Parent and obj ~= char and not protectedMobs[obj] then
             local mainPart = getMainPart(obj)
             if mainPart and isValidDistance(myPos, mainPart.Position) then
                 local sp, onScreen = camera:WorldToViewportPoint(mainPart.Position)
@@ -881,17 +869,16 @@ local function getMobUnderCrosshair()
     if hit and hit.Instance then
         local cur = hit.Instance
         while cur and cur ~= workspace do
-            if cur:IsA("Model") and isMobAlive(cur) then
+            if cur:IsA("Model") and isModelAliveRO(cur) then
                 return cur
             end
             cur = cur.Parent
         end
     end
 
-    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
     local bestMob, minDist = nil, 150 
-    for _, mob in ipairs(container:GetChildren()) do
-        if mob:IsA("Model") and isMobAlive(mob) then
+    for _, mob in ipairs(getMobCandidates()) do
+        if mob.Parent then
             local mainPart = getMainPart(mob)
             if mainPart then
                 local sp, onScreen = camera:WorldToViewportPoint(mainPart.Position)
@@ -915,8 +902,8 @@ openAimWindow = function()
     dlg.Parent = _guiParent
 
     local bg = Instance.new("Frame")
-    bg.Size = UDim2.new(0, 262, 0, 352)
-    bg.Position = UDim2.new(0.5, -131, 0.5, -176)
+    bg.Size = UDim2.new(0, 262, 0, 404)
+    bg.Position = UDim2.new(0.5, -131, 0.5, -202)
     bg.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
     bg.Parent = dlg
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
@@ -1056,9 +1043,32 @@ openAimWindow = function()
     rTip.TextXAlignment = Enum.TextXAlignment.Right
     rTip.Parent = bg
 
+    -- 相机控制方式（默认只改朝向、不动相机位置）
+    local cLbl = Instance.new("TextLabel")
+    cLbl.Size = UDim2.new(1, -20, 0, 12)
+    cLbl.Position = UDim2.new(0, 10, 0, 146)
+    cLbl.BackgroundTransparency = 1
+    cLbl.Text = "相机控制"
+    cLbl.TextColor3 = Color3.fromRGB(180, 190, 210)
+    cLbl.Font = Enum.Font.GothamBold
+    cLbl.TextSize = 9
+    cLbl.TextXAlignment = Enum.TextXAlignment.Left
+    cLbl.Parent = bg
+
+    mkBtn("只改朝向", 0, 162, not CONFIG.takeoverCam, function()
+        CONFIG.takeoverCam = false
+        dlg:Destroy()
+        updateStatus("状态: 相机 = 只改朝向")
+    end)
+    mkBtn("接管相机", 0.5, 162, CONFIG.takeoverCam, function()
+        CONFIG.takeoverCam = true
+        dlg:Destroy()
+        updateStatus("状态: 相机 = 接管(自己算机位)")
+    end)
+
     local listTitle = Instance.new("TextLabel")
     listTitle.Size = UDim2.new(1, -20, 0, 12)
-    listTitle.Position = UDim2.new(0, 10, 0, 146)
+    listTitle.Position = UDim2.new(0, 10, 0, 190)
     listTitle.BackgroundTransparency = 1
     listTitle.Text = "这只怪的全部部件（点一下即瞄准它）:"
     listTitle.TextColor3 = Color3.fromRGB(180, 190, 210)
@@ -1069,7 +1079,7 @@ openAimWindow = function()
 
     local scroll = Instance.new("ScrollingFrame")
     scroll.Size = UDim2.new(1, -20, 0, 190)
-    scroll.Position = UDim2.new(0, 10, 0, 160)
+    scroll.Position = UDim2.new(0, 10, 0, 204)
     scroll.BackgroundColor3 = Color3.fromRGB(15, 18, 24)
     scroll.BorderSizePixel = 0
     scroll.ScrollBarThickness = 4
@@ -1451,9 +1461,8 @@ addSameTypeBtn.InputEnded:Connect(function(input)
 
         local sig = getMobSignature(targetMob)
         local collected = {}
-        local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
-        for _, obj in ipairs(container:GetChildren()) do
-            if obj ~= player.Character and obj:IsA("Model") and not protectedMobs[obj] and isMobAlive(obj) then
+        for _, obj in ipairs(getMobCandidates()) do
+            if obj ~= player.Character and not protectedMobs[obj] then
                 if getMobSignature(obj) == sig then
                     local mainPart = getMainPart(obj)
                     if mainPart then table.insert(collected, {model = obj, part = mainPart}) end
@@ -1671,17 +1680,14 @@ end)
 
 local function getValidMobs()
     local validMobs = {}
-    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
     local char = player.Character
     local myPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
 
-    for _, obj in ipairs(container:GetChildren()) do
-        if obj ~= char and obj:IsA("Model") and not protectedMobs[obj] then
-            if isMobAlive(obj) then
-                local mainPart = getMainPart(obj)
-                if mainPart and isValidDistance(myPos, mainPart.Position) then
-                    table.insert(validMobs, {model = obj, part = mainPart})
-                end
+    for _, obj in ipairs(getMobCandidates()) do
+        if obj ~= char and obj.Parent and not protectedMobs[obj] then
+            local mainPart = getMainPart(obj)
+            if mainPart and isValidDistance(myPos, mainPart.Position) then
+                table.insert(validMobs, {model = obj, part = mainPart})
             end
         end
     end
@@ -1711,7 +1717,6 @@ function startTeleportAttack()
         while isFiring do
             local char = player.Character
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            local tool = char and char:FindFirstChildOfClass("Tool")
             
             if not hrp or hrp.Anchored then
                 task.wait(0.2)
@@ -1723,7 +1728,7 @@ function startTeleportAttack()
                 if CONFIG.scanMode == "screen" then
                     for i = #pendingMobs, 1, -1 do
                         local data = pendingMobs[i]
-                        if protectedMobs[data.model] or not isMobAlive(data.model) or not data.part or not data.part.Parent or not isValidDistance(hrp.Position, data.part.Position) then
+                        if protectedMobs[data.model] or not isModelAliveRO(data.model) or not data.part or not data.part.Parent or not isValidDistance(hrp.Position, data.part.Position) then
                             table.remove(pendingMobs, i)
                             currentTeleportCF = nil 
                         else
@@ -1785,19 +1790,21 @@ function startTeleportAttack()
                         if not isValidDistance(hrp.Position, targetPart.Position) then continue end
                         if protectedMobs[targetMob] then continue end
 
+                        targetText.Text = "定位: " .. tostring(mobNotes[targetMob] or targetMob.Name)
+                        local offset = Vector3.new(CONFIG.offsetX, CONFIG.offsetY, CONFIG.offsetZ)
+                        local aimPart = getAimPart(targetMob, targetPart)
+                        if not aimPart or not aimPart.Parent then aimPart = targetPart end
+
+                        -- 逐帧跟随目标：位置实时更新，直到停留时间到点或目标死亡（无点击、无攻击）
                         local trackStart = tick()
                         while tick() - trackStart < CONFIG.tickRate do
                             if not isFiring or isReturning then break end
-                            
-                            if protectedMobs[targetMob] or not targetPart.Parent or not isMobAlive(targetMob) then 
-                                if isMobDeadStrong(targetMob) then learnDeathPattern(targetMob) end
-                                currentTeleportCF = nil 
-                                break 
+                            if protectedMobs[targetMob] or not targetPart.Parent or not isModelAliveRO(targetMob) then
+                                currentTeleportCF = nil
+                                break
                             end
 
-                            local offset = Vector3.new(CONFIG.offsetX, CONFIG.offsetY, CONFIG.offsetZ)
-                            local aimPos = getAimPoint(targetMob, targetPart)
-                            if not aimPos then aimPos = targetPart.Position end
+                            local aimPos = aimPart.Position
                             local targetPos = aimPos + offset
                             local targetCF = nil
                             if (targetPos - aimPos).Magnitude < 0.05 then
@@ -1806,7 +1813,6 @@ function startTeleportAttack()
                                 targetCF = CFrame.lookAt(targetPos, aimPos)
                             end
                             currentFaceTarget = aimPos
-                            
                             currentTeleportCF = targetCF
 
                             pcall(function()
@@ -1828,7 +1834,7 @@ function startTeleportAttack()
             currentTeleportCF = nil
             mainBtn.Text = "开启次元斩: 关"
             mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
-            warn("[次元斩] 攻击循环异常已停止: " .. tostring(err))
+            warn("[次元斩] 跟随循环异常已停止: " .. tostring(err))
             updateStatus("状态: 循环出错已停止", false)
         end
     end)
@@ -1852,21 +1858,7 @@ local _afScanNext = 0
 local _afLockedPart = nil
 local _afLockedMob = nil
 
--- [修复] 候选表每 0.5s 重建一次，0.1s 扫描只在小范围里挑，避免每次都遍历整个 workspace
-local _afCandNext = 0
-local _afCands = {}
-
-local function afRefreshCandidates()
-    local char = player.Character
-    local container = workspace:FindFirstChild("ENTITY_CONTAINER") or workspace
-    local list = {}
-    for _, obj in ipairs(container:GetChildren()) do
-        if obj:IsA("Model") and obj ~= char and not protectedMobs[obj] and isModelAliveRO(obj) then
-            table.insert(list, obj)
-        end
-    end
-    _afCands = list
-end
+-- 候选表统一由 getMobCandidates() 提供（定义在 isModelAliveRO 之后，全脚本共用）
 
 -- 选相机要锁的怪：全图最近 / 准星附近最近
 local function afPickTarget(cam)
@@ -1879,7 +1871,7 @@ local function afPickTarget(cam)
     local radius = CONFIG.spotRadius
     local bestPart, bestMob, bestScore = nil, nil, math.huge
 
-    for _, obj in ipairs(_afCands) do
+    for _, obj in ipairs(getMobCandidates()) do
         if obj.Parent and not protectedMobs[obj] and isModelAliveRO(obj) then
             local p = getAimPart(obj, getMainPart(obj))
             if p then
@@ -1904,11 +1896,30 @@ local function afPickTarget(cam)
     return bestPart, bestMob
 end
 
+-- [接管相机] 只在“接管相机”开启且锁到目标时生效，其余时间交还官方相机
+local function takeCameraControl(cam)
+    if camSavedType == nil then camSavedType = cam.CameraType end
+    -- 每帧都确认一次：防止游戏自己把 CameraType 改回 Custom
+    if cam.CameraType ~= Enum.CameraType.Scriptable then
+        cam.CameraType = Enum.CameraType.Scriptable
+    end
+end
+
+local function releaseCameraControl(cam)
+    if camSavedType ~= nil then
+        if cam then cam.CameraType = camSavedType end
+        camSavedType = nil
+    end
+end
+
 local function dsCameraFaceBody()
     updateSpotRing()
-    if not autoFaceEnabled then return end
     local cam = workspace.CurrentCamera
     if not cam then return end
+    if not autoFaceEnabled then
+        releaseCameraControl(cam)
+        return
+    end
     camera = cam
 
     local aimPos = nil
@@ -1918,10 +1929,6 @@ local function dsCameraFaceBody()
         local now = tick()
         if now >= _afScanNext then
             _afScanNext = now + 0.1
-            if now >= _afCandNext then
-                _afCandNext = now + 0.5
-                afRefreshCandidates()
-            end
             _afLockedPart, _afLockedMob = afPickTarget(cam)
         end
         if _afLockedPart and _afLockedPart.Parent and _afLockedMob and _afLockedMob.Parent and isModelAliveRO(_afLockedMob) then
@@ -1933,13 +1940,28 @@ local function dsCameraFaceBody()
     end
 
     if aimPos then
-        local camPos = cam.CFrame.Position
-        local targetCF = CFrame.lookAt(camPos, aimPos)
-        if CAM_SMOOTH >= 1 then
-            cam.CFrame = targetCF
+        if CONFIG.takeoverCam then
+            -- 接管模式：机位由脚本计算，与角色/目标天然同步，不会再“飘”
+            takeCameraControl(cam)
+            local char = player.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local charPos = hrp.Position
+                local dir = aimPos - charPos
+                if dir.Magnitude < 0.1 then dir = hrp.CFrame.LookVector else dir = dir.Unit end
+                cam.CFrame = CFrame.lookAt(charPos - dir * CAM_DIST + Vector3.new(0, CAM_HEIGHT, 0), aimPos)
+            end
         else
-            cam.CFrame = cam.CFrame:Lerp(targetCF, CAM_SMOOTH)
+            local camPos = cam.CFrame.Position
+            local targetCF = CFrame.lookAt(camPos, aimPos)
+            if CAM_SMOOTH >= 1 then
+                cam.CFrame = targetCF
+            else
+                cam.CFrame = cam.CFrame:Lerp(targetCF, CAM_SMOOTH)
+            end
         end
+    else
+        releaseCameraControl(cam)   -- 没锁到目标时交还官方相机，避免机位冻住
     end
 end
 
@@ -1962,6 +1984,7 @@ mainBtn.MouseButton1Click:Connect(function()
         currentTeleportCF = nil
         mainBtn.Text = "开启次元斩: 关"
         mainBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 100)
+        targetText.Text = "定位: -"
         if returnEnabled and returnData then
             if doReturn() then updateStatus("状态: 已停止并强制回传") end
         else
@@ -1983,6 +2006,11 @@ exitBtn.MouseButton1Click:Connect(function()
     currentFaceTarget = nil
     aimPointCache = setmetatable({}, {__mode = "k"})
     pcall(function() RunService:UnbindFromRenderStep("DS_CameraFace") end)
+    if camSavedType ~= nil then
+        local cam = workspace.CurrentCamera
+        if cam then cam.CameraType = camSavedType end
+        camSavedType = nil
+    end
     currentTeleportCF = nil
     protectedMobs = setmetatable({}, {__mode = "k"})
     protectNotes = {}
