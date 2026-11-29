@@ -14,6 +14,7 @@ local CONFIG = {
 }
 local targetList = {}
 local currentTarget = nil
+local savedState = nil -- 【新增】用于记录角色的状态
 
 -- ========== 通用文本输入弹窗 ==========
 local function showInputDialog(title, defaultText, callback)
@@ -115,8 +116,8 @@ screenGui.Parent = _guiParent
 
 -- 主窗口
 local mainFrame = Instance.new("Frame")
-mainFrame.Size = UDim2.new(0, 240, 0, 320)
-mainFrame.Position = UDim2.new(0.5, -120, 0.5, -160)
+mainFrame.Size = UDim2.new(0, 240, 0, 350) -- 【调整】加高了面板
+mainFrame.Position = UDim2.new(0.5, -120, 0.5, -175)
 mainFrame.BackgroundColor3 = Color3.fromRGB(20, 25, 30)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -255,10 +256,18 @@ freezeBtn.MouseButton1Click:Connect(function()
     end
 end)
 
+-- 【新增】记录状态栏
+local recordBtn = createBtn("📸 记录状态", 96, 22, Color3.fromRGB(150, 100, 200))
+recordBtn.Size = UDim2.new(0.48, -15, 0, 22)
+
+local restoreBtn = createBtn("🔄 恢复状态", 96, 22, Color3.fromRGB(200, 150, 50))
+restoreBtn.Size = UDim2.new(0.48, -15, 0, 22)
+restoreBtn.Position = UDim2.new(0.52, 5, 0, 96)
+
 -- 列表区
 local scrollFrame = Instance.new("ScrollingFrame")
-scrollFrame.Size = UDim2.new(1, -20, 0, 165)
-scrollFrame.Position = UDim2.new(0, 10, 0, 100)
+scrollFrame.Size = UDim2.new(1, -20, 0, 155) -- 【调整】稍微缩短列表高度
+scrollFrame.Position = UDim2.new(0, 10, 0, 125) -- 【调整】下移
 scrollFrame.BackgroundColor3 = Color3.fromRGB(15, 20, 25)
 scrollFrame.BorderSizePixel = 0
 scrollFrame.ScrollBarThickness = 4
@@ -273,12 +282,12 @@ layout.SortOrder = Enum.SortOrder.LayoutOrder
 layout.Parent = scrollFrame
 
 -- 底部按钮
-local clearBtn = createBtn("🗑 清理列表", 275, 24, Color3.fromRGB(180, 100, 50))
+local clearBtn = createBtn("🗑 清理列表", 290, 24, Color3.fromRGB(180, 100, 50)) -- 【调整】下移
 clearBtn.Size = UDim2.new(0.48, -15, 0, 24)
 
-local exitBtn = createBtn("❌ 退出", 275, 24, Color3.fromRGB(180, 50, 50))
+local exitBtn = createBtn("❌ 退出", 290, 24, Color3.fromRGB(180, 50, 50))
 exitBtn.Size = UDim2.new(0.48, -15, 0, 24)
-exitBtn.Position = UDim2.new(0.52, 5, 0, 275)
+exitBtn.Position = UDim2.new(0.52, 5, 0, 290)
 
 -- ========== 拖拽逻辑 (防多指冲突) ==========
 local function makeDraggable(frame, handle)
@@ -307,9 +316,8 @@ end
 makeDraggable(mainFrame, titleBar)
 makeDraggable(miniFrame, miniFrame)
 
--- ========== 折叠与展开交互 (修复右上角对齐) ==========
+-- ========== 折叠与展开交互 ==========
 collapseBtn.MouseButton1Click:Connect(function()
-    -- 主窗宽240，小窗宽110，差值130。让小窗的 X 坐标加上 130，保持右上角对齐
     miniFrame.Position = UDim2.new(
         mainFrame.Position.X.Scale, 
         mainFrame.Position.X.Offset + 130, 
@@ -321,7 +329,6 @@ collapseBtn.MouseButton1Click:Connect(function()
 end)
 
 expandBtn.MouseButton1Click:Connect(function()
-    -- 展开时，主窗的 X 坐标减去 130，恢复原位
     mainFrame.Position = UDim2.new(
         miniFrame.Position.X.Scale, 
         miniFrame.Position.X.Offset - 130, 
@@ -333,6 +340,51 @@ expandBtn.MouseButton1Click:Connect(function()
 end)
 
 -- ========== 核心功能 ==========
+
+-- 【新增】记录状态逻辑
+recordBtn.MouseButton1Click:Connect(function()
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if not hrp then return end
+    
+    local seat = nil
+    local isSitting = false
+    if humanoid and humanoid.Sit then
+        isSitting = true
+        seat = humanoid.SeatPart
+    end
+    
+    savedState = {
+        cframe = hrp.CFrame,
+        seat = seat,
+        isSitting = isSitting
+    }
+    
+    recordBtn.Text = "✅ 已记录!"
+    task.delay(1, function() if recordBtn and recordBtn.Parent then recordBtn.Text = "📸 记录状态" end end)
+end)
+
+-- 【新增】恢复状态逻辑
+restoreBtn.MouseButton1Click:Connect(function()
+    if not savedState then
+        restoreBtn.Text = "❌ 无记录"
+        task.delay(1, function() if restoreBtn and restoreBtn.Parent then restoreBtn.Text = "🔄 恢复状态" end end)
+        return
+    end
+    
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    
+    -- 如果之前是在座位上，恢复到原位置并保持朝向
+    hrp.CFrame = savedState.cframe
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.RotVelocity = Vector3.zero
+    
+    restoreBtn.Text = "✅ 已恢复!"
+    task.delay(1, function() if restoreBtn and restoreBtn.Parent then restoreBtn.Text = "🔄 恢复状态" end end)
+end)
 
 local function refreshList()
     for _, child in ipairs(scrollFrame:GetChildren()) do
@@ -413,6 +465,7 @@ local function refreshList()
             if tpLongPress then return end
             if tick() - tpPressTime > 0.5 then return end
 
+            -- 【短按逻辑：执行传送】
             currentTarget = data
             miniStatusText.Text = "锁定: " .. string.sub(displayName, 1, 6)
             miniStatusText.TextColor3 = Color3.fromRGB(255, 200, 100)
@@ -427,8 +480,14 @@ local function refreshList()
                     pos = currentTarget.fallbackCF.Position
                 end
                 if pos then
-                    hrp.CFrame = CFrame.new(pos + Vector3.new(0, CONFIG.offsetY, 0))
-                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    -- 【核心修复】保留原朝向
+                    local myLook = hrp.CFrame.LookVector
+                    local targetPos = pos + Vector3.new(0, CONFIG.offsetY, 0)
+                    
+                    if targetPos then
+                        hrp.CFrame = CFrame.lookAt(targetPos, targetPos + myLook)
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                    end
                 end
             end
             tpBtn.Text = "已传"
@@ -540,7 +599,8 @@ RunService.Heartbeat:Connect(function()
     end
 
     if targetPos then
-        local destCF = CFrame.new(targetPos + Vector3.new(0, CONFIG.offsetY, 0))
+        -- 在悬停循环中，如果你开启了冻结，也会保留你原本看的方向
+        local destCF = CFrame.new(targetPos + Vector3.new(0, CONFIG.offsetY, 0)) * (hrp.CFrame - hrp.CFrame.Position)
         
         if CONFIG.keepFrozen then
             hrp.CFrame = destCF
