@@ -2901,28 +2901,45 @@ local function afPickTarget(cam)
     local vp = cam.ViewportSize
     local cx, cy = vp.X / 2, vp.Y / 2
     local radius = CONFIG.spotRadius
+    local myPos = hrp.Position
     local bestPart, bestMob, bestScore = nil, nil, math.huge
 
-    for _, obj in ipairs(getMobCandidates()) do
-        if obj.Parent and not protectedMobs[obj] and isModelAliveRO(obj) then
-            local p = getAimPart(obj, getMainPart(obj))
-            if p then
-                local score = nil
-                if CONFIG.targetMode == "crosshair" then
-                    local sp, onScreen = cam:WorldToViewportPoint(p.Position)
-                    if onScreen and sp.Z > 0 then
-                        local d = math.sqrt((sp.X - cx) ^ 2 + (sp.Y - cy) ^ 2)
-                        if d <= radius then score = d end
-                    end
-                else
-                    score = (p.Position - hrp.Position).Magnitude
-                end
-                if score and score < bestScore then
-                    bestScore = score
-                    bestPart = p
-                    bestMob = obj
-                end
+    -- 统一评分：存活/未保护/距离合格 + 屏幕或最近 → 选出最优
+    local function consider(obj, p)
+        if not obj or not obj.Parent then return end
+        if protectedMobs[obj] or not isModelAliveRO(obj) then return end
+        if not p or not p.Parent then return end
+        if not isValidDistance(myPos, p.Position) then return end   -- 距离限制：复用面板「距离」
+        local score = nil
+        if CONFIG.targetMode == "crosshair" then
+            local sp, onScreen = cam:WorldToViewportPoint(p.Position)
+            if onScreen and sp.Z > 0 then
+                local d = math.sqrt((sp.X - cx) ^ 2 + (sp.Y - cy) ^ 2)
+                if d <= radius then score = d end
             end
+        else
+            score = (p.Position - myPos).Magnitude
+        end
+        if score and score < bestScore then
+            bestScore = score
+            bestPart = p
+            bestMob = obj
+        end
+    end
+
+    if CONFIG.scanMode == "screen" then
+        -- 列表模式：只认「已记录的列表 pendingMobs」；列表为空则不锁定（交还官方相机）
+        if #pendingMobs == 0 then return nil, nil end
+        for _, data in ipairs(pendingMobs) do
+            local obj = data.model
+            if obj and obj.Parent then
+                consider(obj, getAimPart(obj, (data.part and data.part.Parent) and data.part or getMainPart(obj)))
+            end
+        end
+    else
+        -- 全图模式：沿用原候选表 getMobCandidates()，数据不动，全部参与识别
+        for _, obj in ipairs(getMobCandidates()) do
+            consider(obj, getAimPart(obj, getMainPart(obj)))
         end
     end
     return bestPart, bestMob
