@@ -179,7 +179,7 @@ local nightVisionWindow = nil
 local nightVisionSettings = {
     shadows = false, envAo = false, fog = false,
     atmosphere = false, ambient = true, handLight = false,
-    weather = false, freezeBrightness = true
+    weather = false, freezeBrightness = true, sky = false
 }
 
 local camSnapshot = nil
@@ -2135,21 +2135,122 @@ local function saveOriginalLighting()
     end
 end
 
-local function restoreLighting()
+-- 服务器重载 Lighting 时会销毁并重建 Atmosphere，这里每次都取当前实例，避免引用变陈旧
+local function getAtmosphere()
     local Lighting = game:GetService("Lighting")
-    for _, conn in pairs(lightingFrozenConnections) do
-        pcall(function() conn:Disconnect() end)
+    local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+    if atm and atm ~= atmosphereInstance then
+        atmosphereInstance = atm
+        if next(originalAtmosphere) == nil then
+            pcall(function()
+                originalAtmosphere = {
+                    Density = atm.Density, Offset = atm.Offset, Color = atm.Color,
+                    Decay = atm.Decay, Glare = atm.Glare, Haze = atm.Haze
+                }
+            end)
+        end
+    end
+    if atmosphereInstance and not atmosphereInstance.Parent then
+        atmosphereInstance = nil
+    end
+    return atmosphereInstance
+end
+
+-- 【画面滤镜锁定】ColorCorrectionEffect 的 Brightness/Contrast/Tint 直接乘在最终画面上，
+-- 游戏常用它做压暗、闪光、受伤黑屏，锁住它才能真正让亮度不随世界浮动
+local colorCorrectionLocks = {}
+local colorCorrectionWatchConn = nil
+
+local function lockSingleColorCorrection(effect)
+    if not effect or colorCorrectionLocks[effect] then return end
+    local rec = { conns = {} }
+    colorCorrectionLocks[effect] = rec
+    pcall(function()
+        rec.saved = {
+            Brightness = effect.Brightness,
+            Contrast = effect.Contrast,
+            TintColor = effect.TintColor
+        }
+        effect.Brightness = 0
+        effect.Contrast = 0
+        effect.TintColor = Color3.fromRGB(255, 255, 255)
+        table.insert(rec.conns, effect:GetPropertyChangedSignal("Brightness"):Connect(function()
+            if effect.Brightness ~= 0 then pcall(function() effect.Brightness = 0 end) end
+        end))
+        table.insert(rec.conns, effect:GetPropertyChangedSignal("Contrast"):Connect(function()
+            if effect.Contrast ~= 0 then pcall(function() effect.Contrast = 0 end) end
+        end))
+        table.insert(rec.conns, effect:GetPropertyChangedSignal("TintColor"):Connect(function()
+            if effect.TintColor ~= Color3.fromRGB(255, 255, 255) then
+                pcall(function() effect.TintColor = Color3.fromRGB(255, 255, 255) end)
+            end
+        end))
+    end)
+end
+
+local function unlockSingleColorCorrection(effect)
+    local rec = colorCorrectionLocks[effect]
+    if not rec then return end
+    colorCorrectionLocks[effect] = nil
+    for _, c in ipairs(rec.conns or {}) do pcall(function() c:Disconnect() end) end
+    if effect and effect.Parent and rec.saved then
+        pcall(function()
+            effect.Brightness = rec.saved.Brightness
+            effect.Contrast = rec.saved.Contrast
+            effect.TintColor = rec.saved.TintColor
+        end)
+    end
+end
+
+local function lockColorCorrections(enabled)
+    local Lighting = game:GetService("Lighting")
+    if enabled then
+        for _, obj in ipairs(Lighting:GetChildren()) do
+            if obj:IsA("ColorCorrectionEffect") then lockSingleColorCorrection(obj) end
+        end
+        if not colorCorrectionWatchConn then
+            colorCorrectionWatchConn = Lighting.ChildAdded:Connect(function(obj)
+                if nightVisionEnabled and nightVisionSettings.freezeBrightness
+                    and obj and obj:IsA("ColorCorrectionEffect") then
+                    lockSingleColorCorrection(obj)
+                end
+            end)
+        end
+    else
+        if colorCorrectionWatchConn then
+            pcall(function() colorCorrectionWatchConn:Disconnect() end)
+            colorCorrectionWatchConn = nil
+        end
+        for effect in pairs(colorCorrectionLocks) do unlockSingleColorCorrection(effect) end
+    end
+end
+local function restoreLighting()
+    lockColorCorrections(false)
+    local Lighting = game:GetService("Lighting")
+    for _, rec in pairs(lightingFrozenConnections) do
+        if type(rec) == "table" then
+            if rec.conn then pcall(function() rec.conn:Disconnect() end) end
+        else
+            pcall(function() rec:Disconnect() end)
+        end
     end
     lightingFrozenConnections = {}
     
     for prop, val in pairs(originalLighting) do
         pcall(function() Lighting[prop] = val end)
     end
-    if atmosphereInstance and atmosphereInstance.Parent then
+    if getAtmosphere() then
         for prop, val in pairs(originalAtmosphere) do
             pcall(function() atmosphereInstance[prop] = val end)
         end
     end
+end
+
+local function valuesEqual(a, b)
+    if typeof(a) == "Color3" and typeof(b) == "Color3" then
+        return a.R == b.R and a.G == b.G and a.B == b.B
+    end
+    return a == b
 end
 
 local function freezeLightingProperty(instance, propName, targetValue, isFrozen)
@@ -2157,14 +2258,34 @@ local function freezeLightingProperty(instance, propName, targetValue, isFrozen)
     local ok, connKey = pcall(function() return instance:GetFullName() .. "_" .. propName end)
     if not ok or not connKey then return end
 
-    if lightingFrozenConnections[connKey] then
-        pcall(function() lightingFrozenConnections[connKey]:Disconnect() end)
+    local rec = lightingFrozenConnections[connKey]
+    if type(rec) ~= "table" then rec = nil end
+
+    -- 同实例、同目标、同冻结状态：只做一次校正，不重建连接（避免每帧重连）
+    if rec and rec.instance == instance and rec.frozen == isFrozen
+        and valuesEqual(rec.target, targetValue) then
+        if isFrozen then
+            local cur
+            pcall(function() cur = instance[propName] end)
+            if not valuesEqual(cur, targetValue) then
+                pcall(function() instance[propName] = targetValue end)
+            end
+        end
+        return
+    end
+
+    if rec then
+        if rec.conn then pcall(function() rec.conn:Disconnect() end) end
         lightingFrozenConnections[connKey] = nil
     end
+
+    local entry = { instance = instance, target = targetValue, frozen = isFrozen, conn = nil }
+    lightingFrozenConnections[connKey] = entry
+
     pcall(function() instance[propName] = targetValue end)
     if isFrozen then
         pcall(function()
-            lightingFrozenConnections[connKey] = instance:GetPropertyChangedSignal(propName):Connect(function()
+            entry.conn = instance:GetPropertyChangedSignal(propName):Connect(function()
                 pcall(function()
                     if instance[propName] ~= targetValue then instance[propName] = targetValue end
                 end)
@@ -2211,6 +2332,7 @@ local WeatherSuppressor = (function()
         active = false,
         savedEmitters = {}, savedPostFX = {},
         savedAtmospheres = {}, savedFogColor = nil,
+        emitterConns = {},
         conns = {}
     }
 
@@ -2234,6 +2356,30 @@ local WeatherSuppressor = (function()
         return false
     end
 
+    -- 已扫描过的发射器可能被服务器重新 Enabled=true（不触发 DescendantAdded），补一层属性监听
+    local function watchEmitter(obj)
+        if not obj then return end
+        if WS.emitterConns[obj] then return end
+        pcall(function()
+            WS.emitterConns[obj] = obj:GetPropertyChangedSignal("Enabled"):Connect(function()
+                if WS.active and obj.Enabled and obj.Name and nameMatch(obj.Name) then
+                    WS.savedEmitters[obj] = true
+                    pcall(function() obj.Enabled = false end)
+                end
+            end)
+        end)
+    end
+
+    local function pruneEmitterConns()
+        for obj, conn in pairs(WS.emitterConns) do
+            if not obj or not obj.Parent then
+                if conn then pcall(function() conn:Disconnect() end) end
+                WS.emitterConns[obj] = nil
+                WS.savedEmitters[obj] = nil
+            end
+        end
+    end
+
     local function handleObject(obj)
         if not obj or not obj.Parent then return end
         if obj:IsA("ParticleEmitter") or obj:IsA("Beam")
@@ -2241,9 +2387,12 @@ local WeatherSuppressor = (function()
             or obj:IsA("Fire") or obj:IsA("Sparkles") then
             local char = player.Character
             if char and obj:IsDescendantOf(char) then return end
-            if nameMatch(obj.Name) and obj.Enabled then
-                WS.savedEmitters[obj] = true
-                pcall(function() obj.Enabled = false end)
+            if nameMatch(obj.Name) then
+                watchEmitter(obj)
+                if obj.Enabled then
+                    WS.savedEmitters[obj] = true
+                    pcall(function() obj.Enabled = false end)
+                end
             end
         end
     end
@@ -2256,9 +2405,12 @@ local WeatherSuppressor = (function()
                 if obj:IsA("ParticleEmitter") or obj:IsA("Beam")
                     or obj:IsA("Trail") or obj:IsA("Smoke")
                     or obj:IsA("Fire") or obj:IsA("Sparkles") then
-                    if obj.Enabled and nameMatch(obj.Name) then
-                        WS.savedEmitters[obj] = true
-                        pcall(function() obj.Enabled = false end)
+                    if nameMatch(obj.Name) then
+                        watchEmitter(obj)
+                        if obj.Enabled then
+                            WS.savedEmitters[obj] = true
+                            pcall(function() obj.Enabled = false end)
+                        end
                     end
                 end
             end
@@ -2333,15 +2485,40 @@ local WeatherSuppressor = (function()
             end
         end))
 
+        -- 实例级：服务器重载 Lighting 会重建 Atmosphere / Clouds / PostFX，
+        -- 用 ChildAdded 即时接管，比等轮询快一个周期
+        table.insert(WS.conns, Lighting.ChildAdded:Connect(function(obj)
+            if not WS.active or not obj then return end
+            if obj:IsA("Atmosphere") or obj:IsA("Clouds") then
+                sweepAtmospheres()
+            else
+                handleObject(obj)
+                sweepPostFX()
+            end
+        end))
+        table.insert(WS.conns, Lighting.ChildRemoved:Connect(function(obj)
+            if not obj then return end
+            WS.savedAtmospheres[obj] = nil
+            WS.savedPostFX[obj] = nil
+            if WS.savedEmitters[obj] then WS.savedEmitters[obj] = nil end
+        end))
+
         task.spawn(function()
+            local tick = 0
             while WS.active do
-                task.wait(2)
+                task.wait(3)
                 if not WS.active then break end
+                tick = tick + 1
                 sweepPostFX()
                 sweepAtmospheres()
                 local L = game:GetService("Lighting")
                 if L.FogColor ~= Color3.fromRGB(255,255,255) then
                     pcall(function() L.FogColor = Color3.fromRGB(255,255,255) end)
+                end
+                pruneEmitterConns()
+                -- 每 10 个周期(约 30s)做一次全量兜底重扫，覆盖极端重建场景
+                if tick % 10 == 0 then
+                    initialSweepEmitters()
                 end
             end
         end)
@@ -2352,6 +2529,8 @@ local WeatherSuppressor = (function()
         WS.active = false
         for _, c in ipairs(WS.conns) do pcall(function() c:Disconnect() end) end
         WS.conns = {}
+        for _, c in pairs(WS.emitterConns) do pcall(function() c:Disconnect() end) end
+        WS.emitterConns = {}
         
         for obj in pairs(WS.savedEmitters) do
             if obj and obj.Parent then pcall(function() obj.Enabled = true end) end
@@ -2376,30 +2555,114 @@ local WeatherSuppressor = (function()
     return WS
 end)()
 
+-- 天空独立开关：与天气解耦。Sky 会被服务器整体替换，同样走「事件接管 + 兜底巡检」
+local SkySuppressor = (function()
+    local SS = { active = false, saved = nil, conns = {} }
+
+    local PROPS = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt",
+                    "SkyboxUp", "StarCount", "CelestialBodiesShown" }
+
+    local function findSky()
+        return game:GetService("Lighting"):FindFirstChildOfClass("Sky")
+    end
+
+    local function sweep()
+        local sky = findSky()
+        if not sky then return end
+        if SS.saved == nil or SS.saved.instance ~= sky then
+            SS.saved = {
+                instance = sky,
+                SkyboxBk = sky.SkyboxBk, SkyboxDn = sky.SkyboxDn,
+                SkyboxFt = sky.SkyboxFt, SkyboxLf = sky.SkyboxLf,
+                SkyboxRt = sky.SkyboxRt, SkyboxUp = sky.SkyboxUp,
+                StarCount = sky.StarCount,
+                CelestialBodiesShown = sky.CelestialBodiesShown
+            }
+        end
+        pcall(function()
+            sky.SkyboxBk = ""; sky.SkyboxDn = ""; sky.SkyboxFt = ""
+            sky.SkyboxLf = ""; sky.SkyboxRt = ""; sky.SkyboxUp = ""
+            sky.StarCount = 0; sky.CelestialBodiesShown = false
+        end)
+    end
+
+    function SS.enable()
+        if SS.active then return end
+        SS.active = true
+        sweep()
+        local Lighting = game:GetService("Lighting")
+        table.insert(SS.conns, Lighting.ChildAdded:Connect(function(obj)
+            if SS.active and obj and obj:IsA("Sky") then sweep() end
+        end))
+        table.insert(SS.conns, Lighting.ChildRemoved:Connect(function(obj)
+            if not obj then return end
+            if SS.saved and SS.saved.instance == obj then
+                SS.saved = nil
+                if SS.active then task.defer(function() if SS.active then sweep() end end) end
+            end
+        end))
+        task.spawn(function()
+            while SS.active do
+                task.wait(3)
+                if not SS.active then break end
+                sweep()
+            end
+        end)
+    end
+
+    function SS.disable()
+        if not SS.active then return end
+        SS.active = false
+        for _, c in ipairs(SS.conns) do pcall(function() c:Disconnect() end) end
+        SS.conns = {}
+        local sv = SS.saved
+        SS.saved = nil
+        if sv and sv.instance and sv.instance.Parent then
+            local sky = sv.instance
+            for _, p in ipairs(PROPS) do
+                local prop = p
+                if sv[prop] ~= nil then pcall(function() sky[prop] = sv[prop] end) end
+            end
+        end
+    end
+
+    return SS
+end)()
+
 local function applyNightVision()
     if nightVisionSettings.weather then
         if not WeatherSuppressor.active then WeatherSuppressor.enable() end
     else
         if WeatherSuppressor.active then WeatherSuppressor.disable() end
     end
+    if nightVisionSettings.sky then
+        if not SkySuppressor.active then SkySuppressor.enable() end
+    else
+        if SkySuppressor.active then SkySuppressor.disable() end
+    end
     local Lighting = game:GetService("Lighting")
     freezeLightingProperty(Lighting, "Brightness", nightVisionBrightness, nightVisionSettings.freezeBrightness)
+    if nightVisionSettings.freezeBrightness then
+        -- 【亮度锁定】只钉世界亮度的传导源：时间、曝光、画面滤镜
+        freezeLightingProperty(Lighting, "ClockTime", 12, true)
+        freezeLightingProperty(Lighting, "ExposureCompensation", 0.3, true)
+        lockColorCorrections(true)
+    else
+        if originalLighting.ClockTime ~= nil then freezeLightingProperty(Lighting, "ClockTime", originalLighting.ClockTime, false) end
+        if originalLighting.ExposureCompensation ~= nil then freezeLightingProperty(Lighting, "ExposureCompensation", originalLighting.ExposureCompensation, false) end
+        lockColorCorrections(false)
+    end
+    -- 以下四项各自独立控制，不受「冻结」影响
     if nightVisionSettings.ambient then
         freezeLightingProperty(Lighting, "Ambient", Color3.fromRGB(120, 120, 120), true)
         freezeLightingProperty(Lighting, "OutdoorAmbient", Color3.fromRGB(80, 80, 80), true)
         freezeLightingProperty(Lighting, "ColorShift_Bottom", Color3.new(1, 1, 1), true)
         freezeLightingProperty(Lighting, "ColorShift_Top", Color3.new(1, 1, 1), true)
-    if originalLighting.ClockTime and (originalLighting.ClockTime < 6 or originalLighting.ClockTime > 18) then
-        freezeLightingProperty(Lighting, "ClockTime", 12, true)
-    end
-    freezeLightingProperty(Lighting, "ExposureCompensation", 0.3, true)
     else
         if originalLighting.Ambient then freezeLightingProperty(Lighting, "Ambient", originalLighting.Ambient, false) end
         if originalLighting.OutdoorAmbient then freezeLightingProperty(Lighting, "OutdoorAmbient", originalLighting.OutdoorAmbient, false) end
         if originalLighting.ColorShift_Bottom then freezeLightingProperty(Lighting, "ColorShift_Bottom", originalLighting.ColorShift_Bottom, false) end
         if originalLighting.ColorShift_Top then freezeLightingProperty(Lighting, "ColorShift_Top", originalLighting.ColorShift_Top, false) end
-        if originalLighting.ClockTime ~= nil then freezeLightingProperty(Lighting, "ClockTime", originalLighting.ClockTime, false) end
-        if originalLighting.ExposureCompensation ~= nil then freezeLightingProperty(Lighting, "ExposureCompensation", originalLighting.ExposureCompensation, false) end
     end
     if nightVisionSettings.shadows then freezeLightingProperty(Lighting, "GlobalShadows", false, true)
     else if originalLighting.GlobalShadows ~= nil then freezeLightingProperty(Lighting, "GlobalShadows", originalLighting.GlobalShadows, false) end end
@@ -2417,13 +2680,19 @@ local function applyNightVision()
         if originalLighting.FogEnd then freezeLightingProperty(Lighting, "FogEnd", originalLighting.FogEnd, false) end
         if originalLighting.FogStart then freezeLightingProperty(Lighting, "FogStart", originalLighting.FogStart, false) end
     end
-    if atmosphereInstance and atmosphereInstance.Parent then
+    -- 大气：每次都重新获取当前 Atmosphere 实例，服务器重建后仍能自动接管
+    local curAtm = getAtmosphere()
+    if curAtm then
         if nightVisionSettings.atmosphere then
-            freezeLightingProperty(atmosphereInstance, "Density", 0, true)
-            freezeLightingProperty(atmosphereInstance, "Haze", 0, true)
+            freezeLightingProperty(curAtm, "Density", 0, true)
+            freezeLightingProperty(curAtm, "Haze", 0, true)
+            freezeLightingProperty(curAtm, "Glare", 0, true)
+            freezeLightingProperty(curAtm, "Decay", 0, true)
         else
-            if originalAtmosphere.Density then freezeLightingProperty(atmosphereInstance, "Density", originalAtmosphere.Density, false) end
-            if originalAtmosphere.Haze then freezeLightingProperty(atmosphereInstance, "Haze", originalAtmosphere.Haze, false) end
+            if originalAtmosphere.Density then freezeLightingProperty(curAtm, "Density", originalAtmosphere.Density, false) end
+            if originalAtmosphere.Haze then freezeLightingProperty(curAtm, "Haze", originalAtmosphere.Haze, false) end
+            if originalAtmosphere.Glare then freezeLightingProperty(curAtm, "Glare", originalAtmosphere.Glare, false) end
+            if originalAtmosphere.Decay then freezeLightingProperty(curAtm, "Decay", originalAtmosphere.Decay, false) end
         end
     end
     applyHandLight()
@@ -2432,6 +2701,7 @@ end
 local function disableNightVision()
     if nightVisionEnabled then
         WeatherSuppressor.disable()
+        SkySuppressor.disable()
         if nightVisionWindow then nightVisionWindow:Destroy() nightVisionWindow = nil end
         if nightVisionMaintainConnection then nightVisionMaintainConnection:Disconnect() nightVisionMaintainConnection = nil end
         cleanupHandLight()
@@ -2743,8 +3013,8 @@ local function createNightVisionWindow()
     sg.Name = "NightVisionWindow"; sg.Parent = playerGui
     sg.IgnoreGuiInset = true; sg.ResetOnSpawn = false
     local bg = Instance.new("Frame")
-    bg.Parent = sg; bg.Size = UDim2.new(0, 190, 0, 130)
-    bg.Position = UDim2.new(0.5, -95, 0.5, -55)
+    bg.Parent = sg; bg.Size = UDim2.new(0, 190, 0, 150)
+    bg.Position = UDim2.new(0.5, -95, 0.5, -65)
     bg.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
     bg.BackgroundTransparency = 0.2; bg.BorderSizePixel = 0
     bg.Active = true
@@ -2815,6 +3085,7 @@ local function createNightVisionWindow()
     createToggleBtn("补光", "handLight", 8, 96)
     createToggleBtn("天气", "weather", 68, 96)
     createToggleBtn("冻结", "freezeBrightness", 128, 96)
+    createToggleBtn("天空", "sky", 8, 120)
     local resetBtn = Instance.new("TextButton")
     resetBtn.Parent = bg; resetBtn.Size = UDim2.new(0, 55, 0, 18)
     resetBtn.Position = UDim2.new(0, 128, 0, 72)
@@ -2824,8 +3095,9 @@ local function createNightVisionWindow()
     local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 3); rc.Parent = resetBtn
     resetBtn.MouseButton1Click:Connect(function()
         if WeatherSuppressor.active then WeatherSuppressor.disable() end
+        if SkySuppressor.active then SkySuppressor.disable() end
         restoreLighting()
-        nightVisionSettings = { shadows = false, envAo = false, fog = false, atmosphere = false, ambient = true, handLight = false, weather = false, freezeBrightness = true }
+        nightVisionSettings = { shadows = false, envAo = false, fog = false, atmosphere = false, ambient = true, handLight = false, weather = false, freezeBrightness = true, sky = false }
         for _, item in ipairs(windowButtons) do item.updateUI() end
         if nightVisionEnabled then applyNightVision() end
         tanchuangxiaoxi("已重置所有渲染属性", "透视")
@@ -5406,6 +5678,7 @@ end
 
 function fullShutdown()
     WeatherSuppressor.disable()
+    SkySuppressor.disable()
     if isFlying then pcall(toggleFly, false) end
     if speedModeEnabled then pcall(applySpeedMode, false) end
     if noclipEnabled then pcall(disableNoclip) end

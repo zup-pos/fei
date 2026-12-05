@@ -76,6 +76,7 @@ local state = {
     freezeOn = false,
     counterMode = "all",
     currentVisibleTargets = {},
+    addMode = "smart",
 }
 
 local DEFAULT_STYLE = {
@@ -114,6 +115,73 @@ end
 state.globalStyle = deepCopy(DEFAULT_STYLE)
 state.keywordStyle = {}
 
+-- ===== 添加模式(v48.8): smart 智能(默认, 保持原逻辑) / detail 详细(全量降权) =====
+local AUTO_WINDOW_SEC = 10
+local AUTO_WINDOW_CAP = 100
+local autoAddWindowStart = tick()
+local autoAddWindowCount = 0
+local autoAddHalted = false
+
+function resetAutoAddBudget()
+    autoAddWindowStart = tick()
+    autoAddWindowCount = 0
+    autoAddHalted = false
+end
+
+-- 自动扫描新增预算: 仅详细模式生效, 10 秒窗口内最多 100 个, 慢速增长不受限
+function consumeAutoAddBudget()
+    local now = tick()
+    if now - autoAddWindowStart >= AUTO_WINDOW_SEC then
+        autoAddWindowStart = now
+        autoAddWindowCount = 0
+        autoAddHalted = false
+    end
+    if autoAddHalted then return false end
+    if autoAddWindowCount >= AUTO_WINDOW_CAP then
+        autoAddHalted = true
+        if addLog then
+            addLog("自动扫描 " .. AUTO_WINDOW_SEC .. " 秒内已达 " .. AUTO_WINDOW_CAP .. " 个，本轮暂停新增(保护)")
+        end
+        return false
+    end
+    autoAddWindowCount = autoAddWindowCount + 1
+    return true
+end
+
+function canAutoAdd()
+    if state.addMode ~= "detail" then return true end
+    return consumeAutoAddBudget()
+end
+
+local DETAIL_LOW_WORDS = {
+    "hitbox", "trigger", "detect", "zone", "invisible", "barrier",
+    "area", "block", "bounds", "wall", "collision", "collide",
+    "volume", "region", "sensor", "nocollide", "transparent",
+}
+
+-- 详细模式的部件惩罚值: 越大越不优先, 但不直接剔除(墙体/隐形件降权)
+function detailPartPenalty(part)
+    if not part or not part:IsA("BasePart") then return nil end
+    if part:IsA("Terrain") then return 1000 end
+    local p = 0
+    if part.Transparency >= 0.8 or part.LocalTransparencyModifier >= 0.8 then p = p + 60 end
+    if part.Size.Magnitude >= 50 then p = p + 45 end
+    local n = string.lower(part.Name)
+    for _, kw in ipairs(DETAIL_LOW_WORDS) do
+        if string.find(n, kw, 1, true) then p = p + 40; break end
+    end
+    if isEnvironmentName(part.Name) then p = p + 55 end
+    if isJunkPartName(part.Name) then p = p + 20 end
+    local okPm, pm = pcall(function() return part:FindFirstAncestorOfClass("Model") end)
+    if okPm and pm then
+        local hn = string.lower(pm.Name)
+        for _, kw in ipairs({"detect", "zone", "trigger", "area"}) do
+            if string.find(hn, kw, 1, true) then p = p + 25; break end
+        end
+    end
+    return p
+end
+
 local drawGroups = {}
 local topCountText
 
@@ -136,6 +204,8 @@ local lastScanPosition = Vector3.new(0, 0, 0)
 local targetWindow = nil
 local settingsWindow = nil
 local protectWindow = nil
+local protectConfirmDialog = nil
+local protectConfirmTarget = nil
 local logWindow = nil
 local blackholeMenu = nil
 local recordedPositions = setmetatable({}, { __mode = "k" })
@@ -164,6 +234,11 @@ closeAllMainWindows = function()
     logWindow = nil
     if blackholeMenu and blackholeMenu.Parent then blackholeMenu:Destroy() end
     blackholeMenu = nil
+    if protectConfirmDialog and protectConfirmDialog.Parent then
+        protectConfirmDialog:Destroy()
+    end
+    protectConfirmDialog = nil
+    protectConfirmTarget = nil
     closeKeywordDeleteDialog()
 end
 
@@ -350,7 +425,8 @@ function findBestKeyword(root)
     end
     local cur = root.Parent
     local depth = 0
-    while cur and cur ~= workspace and depth < 5 do
+    local maxUp = (state.addMode == "detail") and 10 or 5
+    while cur and cur ~= workspace and depth < maxUp do
         local ptk = tryTagsKeyword(cur)
         if ptk then return ptk end
         local pk = tryExtractKeyword(cur.Name)
@@ -725,7 +801,116 @@ task.spawn(function()
     sweepPromptsByKeywords(true)
 end)
 
+local DETAIL_RAY_LAYERS = 12
+local DETAIL_SCREEN_RADIUS = 120
+
+-- 详细模式拾取: 不再"判定为障碍就穿透", 而是沿射线收集多层候选 + 准星邻域候选统一打分
+function getTargetInCenterDetailed(includeProtected)
+    local vp = camera.ViewportSize
+    local centerX, centerY = vp.X / 2, vp.Y / 2
+    local ray = camera:ViewportPointToRay(centerX, centerY)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filterList = {}
+    if player.Character then table.insert(filterList, player.Character) end
+    if not includeProtected then
+        for t in pairs(state.protectedTargets) do
+            if t then table.insert(filterList, t) end
+        end
+    end
+    for target, entry in pairs(drawGroups) do
+        local ok, parent = pcall(function() return target.Parent end)
+        if ok and parent and not isKeywordDrawEnabled(entry.keyword) then
+            table.insert(filterList, target)
+        end
+    end
+    params.FilterDescendantsInstances = filterList
+    params.IgnoreWater = true
+
+    local best, bestScore = nil, math.huge
+    local function consider(part, layer, dist)
+        if not part or not part:IsA("BasePart") then return end
+        local penalty = detailPartPenalty(part)
+        if penalty == nil then return end
+        local sp = camera:WorldToViewportPoint(part.Position)
+        local screenDist
+        if sp.Z > 0 then
+            local dx = sp.X - centerX
+            local dy = sp.Y - centerY
+            screenDist = math.sqrt(dx * dx + dy * dy)
+        else
+            screenDist = 400
+        end
+        local score = screenDist * 1.2 + layer * 12 + dist * 0.15 + penalty * 1.5
+        if score < bestScore then
+            bestScore = score
+            best = part
+        end
+    end
+
+    local origin = ray.Origin
+    local direction = ray.Direction.Unit
+    local remainingDist = 1000
+    local hitCount = 0
+    while hitCount < DETAIL_RAY_LAYERS and remainingDist > 0.5 do
+        local r = workspace:Raycast(origin, direction * remainingDist, params)
+        if not r then break end
+        hitCount = hitCount + 1
+        consider(r.Instance, hitCount, (r.Position - ray.Origin).Magnitude)
+        local dist = (r.Position - origin).Magnitude
+        if dist <= 0 then break end
+        origin = r.Position + direction * 0.1
+        remainingDist = remainingDist - dist - 0.1
+    end
+
+    do
+        local oParams = OverlapParams.new()
+        oParams.FilterType = Enum.RaycastFilterType.Exclude
+        oParams.FilterDescendantsInstances = filterList
+        oParams.MaxParts = 3000
+        local reach = 160
+        local sphereCenter = ray.Origin + direction * (reach * 0.5)
+        local okOverlap, partsNear = pcall(function()
+            return workspace:GetPartBoundsInRadius(sphereCenter, reach, oParams)
+        end)
+        if okOverlap and partsNear then
+            for _, p in ipairs(partsNear) do
+                if p:IsA("BasePart") then
+                    local sp = camera:WorldToViewportPoint(p.Position)
+                    if sp.Z > 0 then
+                        local dx = sp.X - centerX
+                        local dy = sp.Y - centerY
+                        if math.sqrt(dx * dx + dy * dy) <= DETAIL_SCREEN_RADIUS then
+                            local d = (p.Position - ray.Origin).Magnitude
+                            if d <= 400 then consider(p, 20, d * 1.5) end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if best then return best end
+
+    do
+        local promptTarget = findPromptTarget(centerX, centerY, PROMPT_CROSSHAIR_PIXEL, ray.Origin)
+        if promptTarget then
+            local skip = false
+            if not includeProtected and shouldSkipByProtection(promptTarget) then
+                skip = true
+            end
+            if not skip then
+                return promptTarget
+            end
+        end
+    end
+    return nil
+end
+
 function getTargetInCenter(includeProtected)
+    if state.addMode == "detail" then
+        return getTargetInCenterDetailed(includeProtected)
+    end
     local vp = camera.ViewportSize
     local centerX, centerY = vp.X / 2, vp.Y / 2
     local ray = camera:ViewportPointToRay(centerX, centerY)
@@ -3274,6 +3459,7 @@ function countKeywords()
 end
 function buildExportData()
     local data = { version = 1, exportedAt = os.date("%Y-%m-%d %H:%M:%S"), keywords = {} }
+    data.settings = { addMode = state.addMode }
     for kw, _ in pairs(state.keywords) do
         local entry = {
             note = state.keywordNotes[kw] or "",
@@ -3380,6 +3566,10 @@ function applyImportData(data)
             state.keywordDrawEnabled[kw] = nil
             state.keywordStyle[kw] = nil
         end
+    end
+    if type(data.settings) == "table" then
+        local m = data.settings.addMode
+        if m == "smart" or m == "detail" then state.addMode = m end
     end
     invalidateScanCache()
     return added, skipped
@@ -4789,6 +4979,34 @@ registerSection({
 })
 
     registerSection({
+    key = "addmode", title = "添加模式", contentHeight = 34 + 46 + 8,
+    build = function(content)
+        makeMultiChoiceRow(content, "添加模式",
+            {
+                { key = "smart", label = "智能(默认)" },
+                { key = "detail", label = "详细(全量)" },
+            },
+            function() return state.addMode end,
+            function(v)
+                state.addMode = v
+                addLog("添加模式: " .. (v == "detail" and "详细添加" or "智能添加"))
+            end,
+            nil)
+        local hint = Instance.new("TextLabel")
+        hint.Size = UDim2.new(1, 0, 0, 46)
+        hint.BackgroundTransparency = 1
+        hint.Text = "智能: 透明/超大/名称含 hitbox、wall 等部件视为障碍并跳过(原逻辑)；详细: 全部降权纳入不穿透, 墙体与隐形件仅降权; 自动扫描 10 秒内最多新增 100 个"
+        hint.TextColor3 = Color3.fromRGB(150, 170, 200)
+        hint.Font = Enum.Font.Gotham
+        hint.TextSize = 10
+        hint.TextWrapped = true
+        hint.TextXAlignment = Enum.TextXAlignment.Left
+        hint.TextYAlignment = Enum.TextYAlignment.Top
+        hint.Parent = content
+    end,
+})
+
+    registerSection({
         key = "color", title = "颜色", contentHeight = 3*34 + 2*4,
         build = function(content)
             makeColorRow(content, "射线颜色",
@@ -5015,6 +5233,7 @@ registerSection({
             state.protectCountHidden = false
             state.logCountHidden = false
             state.counterMode = "all"
+            state.addMode = "smart"
             state.scanRadius = 960
             invalidateScanCache()
             refreshAllDrawingStyles()
@@ -5268,6 +5487,124 @@ function openProtectWindow()
     end)
 end
 
+-- ===== v48.9: 短按=添加保护(同一目标再次短按->删除确认框), 长按=打开保护管理 =====
+function closeProtectConfirmDialog()
+    if protectConfirmDialog and protectConfirmDialog.Parent then
+        protectConfirmDialog:Destroy()
+    end
+    protectConfirmDialog = nil
+    protectConfirmTarget = nil
+end
+
+function showProtectDeleteConfirmDialog(target, onConfirm)
+    closeProtectConfirmDialog()
+    if not target then return end
+    local dlg = Instance.new("ScreenGui")
+    dlg.Name = "ProtectDeleteConfirmDialog"; dlg.ResetOnSpawn = false; dlg.IgnoreGuiInset = true
+    dlg.DisplayOrder = 260
+    dlg:SetAttribute("TracerInstanceId", INSTANCE_ID)
+    dlg.Parent = _guiParent
+    protectConfirmDialog = dlg
+    protectConfirmTarget = target
+    local vp = camera.ViewportSize
+    local w = math.min(320, vp.X - 40)
+    local h = math.min(180, vp.Y - 60)
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(0, w, 0, h)
+    bg.Position = UDim2.new(0.5, -w/2, 0.5, -h/2)
+    bg.BackgroundColor3 = Color3.fromRGB(30, 30, 42)
+    bg.BackgroundTransparency = 0.06
+    bg.BorderSizePixel = 0
+    bg.Parent = dlg
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = bg
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -20, 0, 70)
+    title.Position = UDim2.new(0, 10, 0, 10)
+    title.BackgroundTransparency = 1
+    title.Text = "🛡 确定要删除该物体的保护吗？(" .. tostring(target.Name) .. ")"
+    title.TextColor3 = Color3.fromRGB(220, 230, 255)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextWrapped = true
+    title.Parent = bg
+    local cancelBtn = Instance.new("TextButton")
+    cancelBtn.Size = UDim2.new(0.45, -10, 0, 34)
+    cancelBtn.Position = UDim2.new(0.05, 0, 1, -46)
+    cancelBtn.BackgroundColor3 = Color3.fromRGB(100, 80, 100)
+    cancelBtn.Text = "取消"; cancelBtn.TextColor3 = Color3.new(1, 1, 1)
+    cancelBtn.Font = Enum.Font.GothamBold; cancelBtn.TextSize = 13
+    cancelBtn.AutoButtonColor = false
+    cancelBtn.Parent = bg
+    local cc1 = Instance.new("UICorner"); cc1.CornerRadius = UDim.new(0, 5); cc1.Parent = cancelBtn
+    local okBtn = Instance.new("TextButton")
+    okBtn.Size = UDim2.new(0.45, -10, 0, 34)
+    okBtn.Position = UDim2.new(0.5, 0, 1, -46)
+    okBtn.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
+    okBtn.Text = "删除"; okBtn.TextColor3 = Color3.new(1, 1, 1)
+    okBtn.Font = Enum.Font.GothamBold; okBtn.TextSize = 13
+    okBtn.AutoButtonColor = false
+    okBtn.Parent = bg
+    local cc2 = Instance.new("UICorner"); cc2.CornerRadius = UDim.new(0, 5); cc2.Parent = okBtn
+    local function closeSelf()
+        if protectConfirmDialog == dlg then
+            protectConfirmDialog = nil
+            protectConfirmTarget = nil
+        end
+        dlg:Destroy()
+    end
+    bindSafeClick(cancelBtn, closeSelf)
+    bindSafeClick(okBtn, function()
+        closeSelf()
+        local ok, err = pcall(onConfirm)
+        if not ok then warn("[保护删除] " .. tostring(err)) end
+    end)
+end
+
+function findProtectedNode(t)
+    if not t then return nil end
+    if state.protectedTargets[t] then return t end
+    local cur = findModelRoot(t) or t
+    local depth = 0
+    while cur and cur ~= workspace and depth < 30 do
+        if state.protectedTargets[cur] then return cur end
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    return nil
+end
+
+function removeProtectionOf(node)
+    if not node then return false end
+    state.protectedTargets[node] = nil
+    updateProtectBtn()
+    updateBlockedCamps()
+    addLog("已取消保护: " .. tostring(node.Name))
+    if protectWindow and protectWindow.Parent then
+        protectWindow:Destroy(); protectWindow = nil
+        openProtectWindow()
+    end
+    return true
+end
+
+function handleProtectShortPress()
+    -- 确认框未处理时，再次短按保护按钮 = 快捷关闭该确认框
+    if protectConfirmDialog and protectConfirmDialog.Parent then
+        closeProtectConfirmDialog()
+        addLog("已关闭保护确认框")
+        return
+    end
+    local t = getTargetInCenter(true)
+    if not t then addLog("未对准目标"); return end
+    local protNode = findProtectedNode(t)
+    if protNode then
+        showProtectDeleteConfirmDialog(protNode, function()
+            removeProtectionOf(protNode)
+        end)
+        return
+    end
+    protectTarget(t)
+end
+
 local plPressInput = nil
 local plPressPos = nil
 local plPressTime = 0
@@ -5289,12 +5626,12 @@ task.spawn(function()
         task.wait(0.05)
         if plPressInput and not plLongFired and tick() - plPressTime >= PL_LONG_DELAY then
             plLongFired = true
-            local t = getTargetInCenter(true)
-            if t then
-                if state.protectedTargets[t] then unprotectTarget(t)
-                else protectTarget(t) end
+            closeProtectConfirmDialog()
+            if protectWindow and protectWindow.Parent then
+                protectWindow:Destroy()
+                protectWindow = nil
             else
-                addLog("未对准目标")
+                openProtectWindow()
             end
         end
     end
@@ -5309,12 +5646,7 @@ protectListBtn.InputEnded:Connect(function(input)
     plPressInput = nil
     plPressPos = nil
     if wasLong or not wasInside or d >= 30 then return end
-    if protectWindow and protectWindow.Parent then
-        protectWindow:Destroy()
-        protectWindow = nil
-    else
-        openProtectWindow()
-    end
+    handleProtectShortPress()
 end)
 
 local colPressInput = nil
@@ -5373,12 +5705,14 @@ function matchKeywordByName(name, kws)
         keywordMatchCache[name] = extracted
         return extracted
     end
-    if isGenericKeyword(extracted) or #extracted < 4 then
+    local isDetail = (state.addMode == "detail")
+    local minLen = isDetail and 3 or 4
+    if (isGenericKeyword(extracted) and not isDetail) or #extracted < minLen then
         keywordMatchCache[name] = false
         return nil
     end
     for kw, _ in pairs(kws) do
-        if not isGenericKeyword(kw) and #kw >= 4 then
+        if (isDetail or not isGenericKeyword(kw)) and #kw >= minLen then
             if string.find(extracted, kw, 1, true) then
                 keywordMatchCache[name] = kw
                 return kw
@@ -5392,7 +5726,8 @@ end
 function matchRoot(root, inst, kws)
     local cur = inst
     local depth = 0
-    while cur and cur ~= workspace and depth < 6 do
+    local maxDepth = (state.addMode == "detail") and 12 or 6
+    while cur and cur ~= workspace and depth < maxDepth do
         local m = matchKeywordByName(cur.Name, kws)
         if m then return m end
         cur = cur.Parent
@@ -5418,7 +5753,7 @@ function quickNearbyScan()
     local params = OverlapParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     if char then params.FilterDescendantsInstances = { char } end
-    params.MaxParts = NEARBY_MAX_PARTS
+    params.MaxParts = (state.addMode == "detail") and 8000 or NEARBY_MAX_PARTS
     local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(origin, NEARBY_RADIUS, params) end)
     if not ok or not parts then return 0 end
     
@@ -5433,6 +5768,7 @@ function quickNearbyScan()
                 if not playerChars[root] then
                     local matchedKw = matchRoot(root, inst, kws)
                     if matchedKw then
+                        if not canAutoAdd() then break end
                         scannedRoots[root] = true
                         registerDrawEntry(root, {
                             g = createGroup(matchedKw),
@@ -5587,6 +5923,7 @@ function processScanQueue()
                 if not playerChars[root] then
                     local matchedKw = matchRoot(root, inst, kws)
                     if matchedKw then
+                        if not canAutoAdd() then scanQueue = nil; return end
                         scanQueue.seenRoot[root] = true
                         scannedRoots[root] = true
                         registerDrawEntry(root, {
@@ -5675,11 +6012,24 @@ function addTarget(target, autoScan)
     if drawGroups[root] then addLog("已存在: " .. root.Name); return false end
     local keyword = findBestKeyword(root)
     if not keyword then
+        if state.addMode == "detail" then
+            local fallbackKw = makeSingleKeyword()
+            registerDrawEntry(root, {
+                g = createGroup(fallbackKw),
+                label = createNameLabel(fallbackKw),
+                name = root.Name,
+                keyword = fallbackKw,
+                isSingle = true,
+            })
+            addLog("详细添加: 无有效关键词, 已按单目标添加 " .. root.Name, fallbackKw, root)
+            return true
+        end
         addLog("该目标名为通用词无法自动提取关键词: " .. root.Name)
         return false
     end
     state.keywords[keyword] = true
     invalidateScanCache()
+    resetAutoAddBudget()
     registerDrawEntry(root, {
         g = createGroup(keyword),
         label = createNameLabel(keyword),
@@ -6354,4 +6704,4 @@ updateProtectBtn()
 updateBlockedCamps()
 setExpanded(true)
 refreshTargetBtnText()
-addLog("脚本已加载 (v48.7)")
+addLog("脚本已加载 (v48.9)")

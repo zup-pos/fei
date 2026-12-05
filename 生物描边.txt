@@ -1,0 +1,1660 @@
+--[[===========================================================
+  生物描边  Creature Outline  v1.9  (周期重评估自瞄 + 出屏即清除)
+  -----------------------------------------------------------
+  本版改动：
+   · 自瞄改为 0.1s 周期重评估：近距层可抢占远距层，同层需优于 25% 才换
+   · 默认不限制描边数量（maxHighlights = 0）
+   · 新增「限数取舍基准」= 离准星最近（屏幕中心像素距离）
+   · 面板可切换：模式：不限 ⇄ 模式：最近N
+   · 诊断排序同步改为准星距离，并显示屏距(px)
+   · 保留 v1.3 的诊断导出 / 尸体记录 / 折叠 UI
+
+  日志目录（自动探测）：
+   Delta/Workspace/枚举日志/诊断.txt
+   Delta/Workspace/枚举日志/尸体记录.txt
+===========================================================]]--
+
+if _G.__CREATURE_OUTLINE_V3 and type(_G.__CREATURE_OUTLINE_V3.cleanup) == "function" then
+    pcall(function() _G.__CREATURE_OUTLINE_V3.cleanup() end)
+end
+
+local Players          = game:GetService("Players")
+local Workspace        = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui          = game:GetService("CoreGui")
+local CollectionService = game:GetService("CollectionService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+--==================== 配置 ====================
+local CONFIG = {
+    outlineColor        = Color3.fromRGB(255, 0, 0),
+    outlineTransparency = 0,
+    fillTransparency    = 1,
+    depthMode           = Enum.HighlightDepthMode.AlwaysOnTop,
+
+    maxHighlights       = 0,          -- 0 = 不限制描边数量
+    capMode             = "off",      -- "off"=不限 / "nearest"=最近模式（按离准星距离）
+    nearestCap          = 24,         -- nearest 模式下保留的数量
+
+    scanInterval        = 2,
+    fullScanEveryTicks  = 15,
+    tickStep            = 0.25,
+    flushLinesEvery     = 16,
+
+    namePrefixes        = { "Creature_", "Beast_", "Boss_", "Mini_", "Elite_" },
+    folderWhitelist     = { Flock = true, Horde = true, Beasts = true },
+    useHumanoidFallback = true,
+    useAnimCtrlFallback = true,
+
+    recordCorpse        = true,
+    corpseLogName       = "尸体记录.txt",
+    diagLogName         = "诊断.txt",
+    corpseMaxWatch      = 40,
+    corpseTimeout       = 60,
+
+    aim = {
+        enabled     = false,     -- 准星自瞄总开关
+        partName    = "auto",    -- auto / Head / HumanoidRootPart / center / 任意子对象名
+        rangePx     = 140,       -- 准星屏距上限（像素）
+        rangeStuds  = 300,       -- 世界距离上限（米）
+        stepPx      = 10,
+        stepStuds   = 10,
+        nearRange   = 50,        -- 近距阈值（米）：★此距离内优先「离自己最近」
+        stepNear    = 5,
+        repickSec   = 0.1,       -- 自瞄重评估间隔（秒）
+        swapGain    = 0.75,      -- 同层换目标阈值：新目标度量需 < 当前*该值
+    },
+
+    protect = {
+        longPressSec = 0.5,      -- 长按判定秒数
+    },
+
+    screenOnly      = true,      -- 仅屏幕内绘制（含墙后不可见的）
+    screenMarginPx  = 20,        -- 屏幕边界容差（像素）
+    screenInterval  = 0.25,      -- 屏内集合刷新间隔（秒）
+
+    autoStart           = true,
+    debug               = false,
+}
+
+--==================== 状态 ====================
+local outlines = setmetatable({}, { __mode = "k" })
+local enabled  = CONFIG.autoStart
+local running  = true
+local cleaned  = false
+local pending  = {}
+local roots    = {}
+local conns    = {}
+local corpseRecords = {}
+local pendingLines  = {}
+local watchers      = 0
+local lastTitle     = ""
+local lastBtnText   = ""
+local failCount     = 0
+local collapsed     = false
+local dragging, dragStart, startPos = false, nil, nil
+
+-- 强引用观察表：用于检测"模型被移除"（弱表会被 GC，抓不到）
+local watchedList = {}
+local watchedSet  = setmetatable({}, { __mode = "k" })
+local recorded    = setmetatable({}, { __mode = "k" })
+
+local function track(c) conns[#conns + 1] = c; return c end
+
+--==================== 基础工具 ====================
+local function yn(b) return b and "Y" or "N" end
+
+local function fullNameOf(obj, maxLen)
+    local p = "?"
+    pcall(function() p = obj:GetFullName() end)
+    maxLen = maxLen or 120
+    if #p > maxLen then p = "..." .. string.sub(p, #p - maxLen + 4) end
+    return p
+end
+
+local function normalizeName(n)
+    local s = n
+    s = s:gsub("%s*%b()", "")
+    s = s:gsub("_?[Ll][Oo][Dd]%d+$", "")
+    s = s:gsub("_?[Rr]ig$", "")
+    s = s:gsub("[%s_%-]+%d+$", "")
+    s = s:gsub("%d+$", "")
+    s = s:gsub("[%s_%-]+$", "")
+    if s == "" then s = n end
+    return s
+end
+
+local function hasPrefix(name)
+    for _, p in ipairs(CONFIG.namePrefixes) do
+        if string.sub(name, 1, #p) == p then return true end
+    end
+    return false
+end
+
+local function inWhitelistFolder(model)
+    local p = model.Parent
+    for _ = 1, 3 do
+        if not p or p == Workspace then break end
+        if CONFIG.folderWhitelist[p.Name] then return true end
+        p = p.Parent
+    end
+    return false
+end
+
+local function isMyCharacter(model)
+    if model == LocalPlayer.Character then return true end
+    if Players:GetPlayerFromCharacter(model) then return true end
+    return false
+end
+
+local function humanoidOf(model)
+    return model:FindFirstChildOfClass("Humanoid")
+end
+
+local function animCtrlOf(model)
+    return model:FindFirstChildOfClass("AnimationController")
+end
+
+local function countOf(t)
+    local n = 0
+    for _ in pairs(t) do n = n + 1 end
+    return n
+end
+
+local function partStats(model)
+    local parts, unanchored = 0, 0
+    pcall(function()
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") then
+                parts = parts + 1
+                if not d.Anchored then unanchored = unanchored + 1 end
+            end
+        end
+    end)
+    return parts, unanchored
+end
+
+local function sizeText(model)
+    local ok, ext = pcall(function() return model:GetExtentsSize() end)
+    if not ok or not ext then return "?" end
+    return string.format("%.0fx%.0fx%.0f", ext.X, ext.Y, ext.Z)
+end
+
+local function tagsOf(obj)
+    local ok, ts = pcall(function() return CollectionService:GetTags(obj) end)
+    if not ok or not ts or #ts == 0 then return "-" end
+    return table.concat(ts, ",")
+end
+
+local function attrKeysOf(obj, limit)
+    local ok, attrs = pcall(function() return obj:GetAttributes() end)
+    if not ok or not attrs then return "-" end
+    local keys, n = {}, 0
+    for k in pairs(attrs) do
+        n = n + 1
+        if n > (limit or 3) then break end
+        keys[#keys + 1] = tostring(k)
+    end
+    if #keys == 0 then return "-" end
+    return table.concat(keys, ",")
+end
+
+local function getFocusPosition()
+    local cam = Workspace.CurrentCamera
+    if cam then return cam.CFrame.Position end
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then return hrp.Position end
+    return Vector3.zero
+end
+
+local function distanceTo(model, pos)
+    local ok, pivot = pcall(function() return model:GetPivot() end)
+    if not ok or not pivot then return math.huge end
+    return (pivot.Position - pos).Magnitude
+end
+
+-- 准星距离：目标投影到屏幕上，与屏幕中心（准星）的像素距离
+-- 在相机背后返回 math.huge；在屏幕外给予惩罚，排在屏内目标之后
+local function crosshairDist(model)
+    local cam = Workspace.CurrentCamera
+    if not cam then return math.huge end
+    local ok, pivot = pcall(function() return model:GetPivot() end)
+    if not ok or not pivot then return math.huge end
+    local pos = pivot.Position
+    local ok2, sp, onScreen = pcall(function() return cam:WorldToViewportPoint(pos) end)
+    if not ok2 or not sp then return math.huge end
+    if sp.Z <= 0 then return math.huge end
+    local vs = cam.ViewportSize
+    local cx, cy = vs.X * 0.5, vs.Y * 0.5
+    local dx, dy = sp.X - cx, sp.Y - cy
+    local d = math.sqrt(dx * dx + dy * dy)
+    if onScreen == false then d = d + 100000 end
+    return d
+end
+
+-- 屏幕内判定：模型中心点投影是否落在视口矩形内（带容差）
+local function isOnScreen(model, margin)
+    local cam = Workspace.CurrentCamera
+    if not cam then return false end
+    local ok, pivot = pcall(function() return model:GetPivot() end)
+    if not ok or not pivot then return false end
+    local ok2, sp = pcall(function() return cam:WorldToViewportPoint(pivot.Position) end)
+    if not ok2 or not sp then return false end
+    if sp.Z <= 0 then return false end
+    local vs = cam.ViewportSize
+    margin = margin or 0
+    -- 用包围盒半对角线换算屏幕像素半径，避免「中心出屏但身体在屏内」被漏描
+    local r = 0
+    local ok3, ext = pcall(function() return model:GetExtentsSize() end)
+    if ok3 and ext and sp.Z > 0.1 then
+        local fovY = math.rad(cam.FieldOfView or 70)
+        local pxPerStud = (vs.Y * 0.5) / (math.tan(fovY * 0.5) * math.max(sp.Z, 0.1))
+        r = (ext.Magnitude * 0.5) * pxPerStud
+    end
+    local m2 = margin + r
+    return sp.X >= -m2 and sp.X <= vs.X + m2
+        and sp.Y >= -m2 and sp.Y <= vs.Y + m2
+end
+
+local function screenSize()
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize
+    if vs then return string.format("%dx%d", vs.X, vs.Y) end
+    return "?"
+end
+
+--==================== 识别 ====================
+-- 返回 true, reason
+local function isCreature(model)
+    if not model or not model:IsA("Model") then return false, nil end
+    if model.Parent == nil then return false, nil end
+    if isMyCharacter(model) then return false, nil end
+    if hasPrefix(model.Name) then return true, "prefix" end
+    if inWhitelistFolder(model) then return true, "folder" end
+    if CONFIG.useHumanoidFallback and humanoidOf(model) then return true, "humanoid" end
+    if CONFIG.useAnimCtrlFallback and animCtrlOf(model) then return true, "animctrl" end
+    return false, nil
+end
+
+local function isAlive(model)
+    local h = humanoidOf(model)
+    if h then return (h.Health or 0) > 0 end
+    return true
+end
+
+--==================== 落盘 ====================
+local LOG_DIRS = {
+    "枚举日志/",
+    "/sdcard/Delta/Workspace/枚举日志/",
+    "/storage/emulated/0/Delta/Workspace/枚举日志/",
+    "",
+}
+local logDirOK = nil
+
+local function ensureFolders()
+    if type(makefolder) == "function" then
+        pcall(makefolder, "枚举日志")
+        pcall(makefolder, "/sdcard/Delta/Workspace/枚举日志")
+        pcall(makefolder, "/storage/emulated/0/Delta/Workspace/枚举日志")
+    end
+end
+
+local function probeWrite()
+    if type(writefile) ~= "function" then return nil end
+    ensureFolders()
+    local stamp = os.date("%H:%M:%S")
+    for _, d in ipairs(LOG_DIRS) do
+        if pcall(writefile, d .. "探针.txt", "probe " .. stamp) then
+            logDirOK = d
+            return d
+        end
+    end
+    logDirOK = nil
+    return nil
+end
+
+local function writeText(fileName, text, append)
+    if type(writefile) ~= "function" then return nil end
+    local dirs = logDirOK and { logDirOK } or LOG_DIRS
+    for _, d in ipairs(dirs) do
+        local p = d .. fileName
+        if append and type(appendfile) == "function" then
+            if pcall(appendfile, p, text) then logDirOK = logDirOK or d; return p end
+        end
+        local old = ""
+        if append and type(readfile) == "function" then
+            local okR, back = pcall(readfile, p)
+            if okR and type(back) == "string" then old = back end
+        end
+        if pcall(writefile, p, old .. text) then logDirOK = logDirOK or d; return p end
+    end
+    return nil
+end
+
+local function flushLines(force)
+    if #pendingLines == 0 then return end
+    if not force and #pendingLines < 6 then return end
+    local text = table.concat(pendingLines, "\n") .. "\n"
+    if writeText(CONFIG.corpseLogName, text, true) then
+        pendingLines = {}
+    end
+end
+
+local function queueLine(line)
+    pendingLines[#pendingLines + 1] = line
+    if #pendingLines >= 25 then flushLines(true) end
+end
+
+--==================== 尸体记录 ====================
+local function transparencyStats(model)
+    local sum, n, mx = 0, 0, 0
+    pcall(function()
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local t = d.Transparency or 0
+                sum = sum + t
+                n = n + 1
+                if t > mx then mx = t end
+            end
+        end
+    end)
+    if n == 0 then return 1, 1 end
+    return sum / n, mx
+end
+
+local function startCorpseWatch(model, cause)
+    if not CONFIG.recordCorpse then return end
+    if recorded[model] then return end
+    recorded[model] = true
+
+    local parts = select(1, partStats(model))
+    local h = humanoidOf(model)
+    local rec = {
+        name   = model.Name,
+        tpl    = normalizeName(model.Name),
+        path   = fullNameOf(model, 110),
+        parts  = parts,
+        cause  = cause or "died",
+        hp     = h and math.floor(h.Health) or -1,
+        hasH   = h ~= nil,
+        tDeath = os.date("%H:%M:%S"),
+        samples = {},
+        fade   = nil,
+    }
+    corpseRecords[#corpseRecords + 1] = rec
+    if #corpseRecords > 150 then table.remove(corpseRecords, 1) end
+
+    if cause == "removed" then
+        rec.fade = 0
+        rec.samples[#rec.samples + 1] = "removed"
+        queueLine(string.format("[%s] %s | 模板=%s | parts=%d | H=%s | 消失=移除(0s) | %s",
+            rec.tDeath, rec.name, rec.tpl, rec.parts, yn(rec.hasH), rec.path))
+        flushLines(false)
+        return
+    end
+
+    if watchers >= CONFIG.corpseMaxWatch then
+        queueLine(string.format("[%s] %s | 观察队列已满，跳过采样 | %s",
+            rec.tDeath, rec.name, rec.path))
+        return
+    end
+    watchers = watchers + 1
+
+    task.spawn(function()
+        local elapsed = 0
+        local steps = math.max(1, math.floor(CONFIG.corpseTimeout / CONFIG.scanInterval))
+        for _ = 1, steps do
+            task.wait(CONFIG.scanInterval)
+            if cleaned then break end
+            elapsed = elapsed + CONFIG.scanInterval
+            if model.Parent == nil then
+                rec.fade = elapsed
+                rec.samples[#rec.samples + 1] = string.format("%ds:GONE", elapsed)
+                break
+            end
+            local avg, mx = transparencyStats(model)
+            rec.samples[#rec.samples + 1] = string.format("%ds:%.2f", elapsed, avg)
+            if mx >= 0.95 then rec.fade = elapsed; break end
+        end
+        watchers = math.max(0, watchers - 1)
+        queueLine(string.format(
+            "[%s] %s | 模板=%s | parts=%d | H=%s | 消失=%s | 曲线=%s | %s",
+            rec.tDeath, rec.name, rec.tpl, rec.parts, yn(rec.hasH),
+            rec.fade and (rec.fade .. "s") or ("超时>" .. CONFIG.corpseTimeout .. "s"),
+            table.concat(rec.samples, " > "), rec.path))
+        flushLines(false)
+    end)
+end
+
+--==================== 描边 ====================
+-- 创建/复用：句柄还在但已被引擎剔除时重建；池化隐藏的重新启用
+local function createOutline(model)
+    local hl = outlines[model]
+    if hl and hl.Parent then
+        hl.Enabled = true
+        return
+    end
+    hl = Instance.new("Highlight")
+    hl.Name                = "__CreatureOutline"
+    hl.Adornee             = model
+    hl.FillColor           = CONFIG.outlineColor
+    hl.FillTransparency    = CONFIG.fillTransparency
+    hl.OutlineColor        = CONFIG.outlineColor
+    hl.OutlineTransparency = CONFIG.outlineTransparency
+    hl.DepthMode           = CONFIG.depthMode
+    hl.Enabled             = true
+    hl.Parent              = model
+    outlines[model] = hl
+end
+
+-- 直接销毁（不缓存）：出屏即清除，进屏重新创建
+local function removeOutline(model)
+    local hl = outlines[model]
+    if not hl then return end
+    outlines[model] = nil
+    if hl.Parent then pcall(function() hl:Destroy() end) end
+end
+
+-- 真正在显示的描边数量
+local function countVisible()
+    local n = 0
+    for _, hl in pairs(outlines) do
+        if hl and hl.Parent and hl.Enabled then n = n + 1 end
+    end
+    return n
+end
+
+local function clearAll()
+    local keys = {}
+    for m in pairs(outlines) do keys[#keys + 1] = m end
+    for _, m in ipairs(keys) do removeOutline(m) end
+end
+
+-- off   = 不限数量，直接返回（唯一上限来自引擎自身）
+-- nearest = 按「离准星最近」保留 nearestCap 个
+local function enforceCap()
+    if CONFIG.capMode ~= "nearest" then return end
+    local cap = CONFIG.nearestCap or 0
+    if cap <= 0 then return end
+    local n = countVisible()
+    if n <= cap then return end
+    local arr = {}
+    for m, hl in pairs(outlines) do
+        if hl and hl.Enabled then arr[#arr + 1] = m end
+    end
+    table.sort(arr, function(a, b) return crosshairDist(a) < crosshairDist(b) end)
+    for i = cap + 1, n do removeOutline(arr[i]) end
+end
+
+--==================== 观察队列 ====================
+local function watchModel(model)
+    if watchedSet[model] then return end
+    watchedSet[model] = true
+    watchedList[#watchedList + 1] = model
+    if #watchedList > 120 then table.remove(watchedList, 1) end
+end
+
+local function ensureDeathWatch(model)
+    if not CONFIG.recordCorpse then return end
+    watchModel(model)
+    local h = humanoidOf(model)
+    if not h or h:GetAttribute("__coHooked") then return end
+    h:SetAttribute("__coHooked", true)
+    local c
+    c = h.Died:Connect(function()
+        pcall(startCorpseWatch, model, "died")
+        pcall(removeOutline, model)
+        if c then pcall(function() c:Disconnect() end) end
+    end)
+    track(c)
+end
+
+--==================== 保护名单 ====================
+local protectList = {}                                  -- { {model=, name=, note=} }
+local protectSet  = setmetatable({}, { __mode = "k" })  -- model -> entry
+
+local function protectIndexOf(model)
+    local e = protectSet[model]
+    if not e then return nil end
+    for i = 1, #protectList do
+        if protectList[i] == e then return i end
+    end
+    return nil
+end
+
+local function isProtected(model)
+    return model ~= nil and protectSet[model] ~= nil
+end
+
+local function protectDisplayName(e)
+    if e.note and e.note ~= "" then return e.note end
+    return e.name
+end
+
+local function addProtect(model)
+    if not model or isProtected(model) then return nil end
+    local e = { model = model, name = model.Name, note = "" }
+    protectList[#protectList + 1] = e
+    protectSet[model] = e
+    removeOutline(model)
+    return e
+end
+
+local function removeProtectAt(i)
+    local e = protectList[i]
+    if not e then return end
+    protectSet[e.model] = nil
+    table.remove(protectList, i)
+    removeOutline(e.model)
+end
+
+local function clearProtect()
+    for i = #protectList, 1, -1 do removeProtectAt(i) end
+end
+
+--==================== 扫描 ====================
+local function rememberRoot(model)
+    local cur, last = model, nil
+    for _ = 1, 6 do
+        if not cur or cur == Workspace then break end
+        last = cur
+        cur = cur.Parent
+    end
+    if last and last.Parent == Workspace then roots[last.Name] = true end
+end
+
+local function consider(model, keep)
+    if not model or not model.Parent then return end
+    if isProtected(model) then return end
+    local ok2 = isCreature(model)
+    if not ok2 then return end
+    if CONFIG.screenOnly and not isOnScreen(model, CONFIG.screenMarginPx) then return end
+    rememberRoot(model)
+    pcall(ensureDeathWatch, model)
+    if not isAlive(model) then
+        removeOutline(model)
+        return
+    end
+    keep[model] = true
+    if not outlines[model] then pcall(createOutline, model) end
+end
+
+local function scanList(list, keep)
+    for _, obj in ipairs(list) do
+        if obj:IsA("Model") then consider(obj, keep) end
+    end
+end
+
+local function partialScan(keep)
+    local names = {}
+    for name in pairs(roots) do names[#names + 1] = name end
+    for _, name in ipairs(names) do
+        local ch = Workspace:FindFirstChild(name)
+        if ch then
+            local ok, d = pcall(function() return ch:GetDescendants() end)
+            if ok and d then scanList(d, keep) end
+        end
+    end
+    for _, ch in ipairs(Workspace:GetChildren()) do
+        if ch:IsA("Model") then consider(ch, keep) end
+    end
+end
+
+local function fullScan(keep)
+    local ok, d = pcall(function() return Workspace:GetDescendants() end)
+    if ok and d then scanList(d, keep) end
+end
+
+local function doScan(full)
+    if cleaned or not enabled then return end
+    local keep = {}
+    if full then fullScan(keep) else partialScan(keep) end
+    local keys = {}
+    for m in pairs(outlines) do keys[#keys + 1] = m end
+    for _, m in ipairs(keys) do
+        if not m.Parent then
+            removeOutline(m)              -- 模型没了
+        elseif not keep[m] then
+            removeOutline(m)              -- 出屏/未命中：直接清除，进屏再建
+        end
+    end
+    enforceCap()
+end
+
+local function flushPending()
+    if cleaned or not enabled then pending = {}; return end
+    local keep = {}
+    for m in pairs(pending) do
+        if m and m.Parent then consider(m, keep) end
+    end
+    pending = {}
+    enforceCap()
+end
+
+-- 检测观察队列里被移除的模型（无 Humanoid 的怪只能靠这个判死）
+local function checkRemoved()
+    for i = #watchedList, 1, -1 do
+        local m = watchedList[i]
+        if m then
+            local gone = false
+            pcall(function() gone = (m.Parent == nil) end)
+            if gone then
+                pcall(startCorpseWatch, m, "removed")
+                watchedSet[m] = nil
+                table.remove(watchedList, i)
+            end
+        else
+            table.remove(watchedList, i)
+        end
+    end
+end
+
+--==================== 诊断 ====================
+local function diagLine(tag, idx, model, focus)
+    local h = humanoidOf(model)
+    local ac = animCtrlOf(model)
+    local parts, un = partStats(model)
+    local reason = select(2, isCreature(model)) or "-"
+    return string.format("%s%d %.0fpx %.0fm %s | H=%s HP=%s AC=%s p=%d u=%d S=%s T=%s A=%s R=%s | %s",
+        tag, idx, crosshairDist(model), distanceTo(model, focus), model.Name,
+        yn(h ~= nil), h and tostring(math.floor(h.Health)) or "-",
+        yn(ac ~= nil), parts, un, sizeText(model),
+        tagsOf(model), attrKeysOf(model, 3), reason, fullNameOf(model, 100))
+end
+
+local function buildDiag()
+    local out = {}
+    local focus = getFocusPosition()
+    out[#out + 1] = "===== DIAG " .. os.date("%Y-%m-%d %H:%M:%S") .. " ====="
+    out[#out + 1] = string.format("placeId=%s viewport=%s write=%s dir=%s",
+        tostring(game.PlaceId), screenSize(), yn(logDirOK ~= nil), tostring(logDirOK))
+    out[#out + 1] = string.format("targets=%d watched=%d corpses=%d enabled=%s capMode=%s",
+        countVisible(), #watchedList, #corpseRecords, tostring(enabled), CONFIG.capMode)
+    out[#out + 1] = "prefixes=" .. table.concat(CONFIG.namePrefixes, ",")
+    out[#out + 1] = ""
+
+    -- 已描目标（按准星距离由近到远）
+    local list = {}
+    for m in pairs(outlines) do list[#list + 1] = m end
+    table.sort(list, function(a, b) return crosshairDist(a) < crosshairDist(b) end)
+    out[#out + 1] = "-- TARGETED (" .. #list .. ")"
+    for i = 1, math.min(#list, 40) do
+        out[#out + 1] = diagLine("T", i, list[i], focus)
+    end
+    out[#out + 1] = ""
+
+    -- 疑似未描（有 Humanoid / AnimationController，且未锚定）
+    local cand = {}
+    local ok, desc = pcall(function() return Workspace:GetDescendants() end)
+    if ok and desc then
+        local scanned = 0
+        for _, o in ipairs(desc) do
+            if o:IsA("Model") and not isMyCharacter(o) and o ~= LocalPlayer.Character then
+                scanned = scanned + 1
+                if scanned <= 8000 then
+                    local h = o:FindFirstChildOfClass("Humanoid")
+                    local ac = o:FindFirstChildOfClass("AnimationController")
+                    if (h or ac) and not outlines[o] then
+                        local d = distanceTo(o, focus)
+                        if d < 500 then
+                            cand[#cand + 1] = { m = o, d = crosshairDist(o) }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(cand, function(a, b) return a.d < b.d end)
+    out[#out + 1] = "-- UNTARGETED (" .. #cand .. ")"
+    for i = 1, math.min(#cand, 30) do
+        out[#out + 1] = diagLine("U", i, cand[i].m, focus)
+    end
+    out[#out + 1] = ""
+
+    -- 尸体记录
+    out[#out + 1] = "-- CORPSES (" .. #corpseRecords .. ")"
+    for i = 1, math.min(#corpseRecords, 15) do
+        local r = corpseRecords[i]
+        out[#out + 1] = string.format("C%d %s | %s | H=%s | 消失=%s | %s",
+            i, r.name, r.cause, yn(r.hasH), r.fade and (r.fade .. "s") or "?", r.path)
+    end
+
+    return table.concat(out, "\n")
+end
+
+--==================== 准星自瞄 ====================
+local RunService = game:GetService("RunService")
+local aimTarget = nil
+local aimPickAt = 0
+
+local PART_MODES = { "auto", "Head", "HumanoidRootPart", "center" }
+local PART_TEXT  = { auto = "自动", Head = "头", HumanoidRootPart = "根", center = "中心" }
+
+local function partLabel(mode)
+    return "部位：" .. (PART_TEXT[mode] or tostring(mode))
+end
+
+local function bboxCenterOf(model)
+    local ok, cf = pcall(function() return model:GetBoundingBox() end)
+    if ok and cf then return cf.Position end
+    return nil
+end
+
+local function pointOfPart(obj)
+    if obj and obj:IsA("BasePart") then return obj.Position end
+    return nil
+end
+
+-- 瞄准点：auto=主部位→头→根→包围盒中心；center=包围盒中心；其他=按名字找子对象
+local function getAimPoint(model)
+    if not model or not model.Parent then return nil end
+    local mode = CONFIG.aim.partName
+    if mode == "auto" then
+        return pointOfPart(model.PrimaryPart)
+            or pointOfPart(model:FindFirstChild("Head"))
+            or pointOfPart(model:FindFirstChild("HumanoidRootPart"))
+            or bboxCenterOf(model)
+    elseif mode == "center" then
+        return bboxCenterOf(model)
+    else
+        return pointOfPart(model:FindFirstChild(mode, true)) or bboxCenterOf(model)
+    end
+end
+
+-- 双条件筛选：屏距 ≤ rangePx 且 世界距离 ≤ rangeStuds
+-- 近距（≤ nearRange）优先「离自己最近」（tier=1）；否则「准星最近」（tier=2）
+-- 候选 = 当前已描目标（已排除保护与屏外）
+-- 返回 { model = , tier = , metric = }：tier 越小越优先，metric 越小越好
+local function pickAimTarget()
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil end
+    local camPos = cam.CFrame.Position
+    local nearRange = CONFIG.aim.nearRange or 0
+    local bestNear, bestNearD = nil, math.huge
+    local bestFar, bestFarPx = nil, math.huge
+    for m, hl in pairs(outlines) do
+        if m and m.Parent and hl and hl.Enabled and not isProtected(m) then
+            local okP, pivot = pcall(function() return m:GetPivot() end)
+            local dist = (okP and pivot) and (pivot.Position - camPos).Magnitude or math.huge
+            if dist <= CONFIG.aim.rangeStuds then
+                if dist <= nearRange then
+                    -- 近距：候选已在描边表里（屏内 + 有红边），纯按距离取最近
+                    if dist < bestNearD then
+                        bestNear, bestNearD = m, dist
+                    end
+                else
+                    local px = crosshairDist(m)
+                    if px <= CONFIG.aim.rangePx and px < bestFarPx then
+                        bestFar, bestFarPx = m, px
+                    end
+                end
+            end
+        end
+    end
+    if bestNear then return { model = bestNear, tier = 1, metric = bestNearD } end
+    if bestFar then return { model = bestFar, tier = 2, metric = bestFarPx } end
+    return nil
+end
+
+-- 短按添加用：准星范围内最近的生物（含已保护对象，便于取消）
+local function pickCrosshairModel()
+    local best, bestPx = nil, math.huge
+    local function tryOne(m)
+        if not m or not m.Parent then return end
+        local hl = outlines[m]
+        if not (hl and hl.Enabled) then return end
+        local px = crosshairDist(m)
+        if px <= CONFIG.aim.rangePx and px < bestPx then
+            best, bestPx = m, px
+        end
+    end
+    for m in pairs(outlines) do tryOne(m) end
+    for i = 1, #protectList do tryOne(protectList[i].model) end
+    return best
+end
+
+-- 目标失效：Parent 为空 / 已不在描边表（出屏即被清除）/ 已死 / 超出范围
+-- 返回 valid, tier, metric（tier 1=近距层 2=远距层）
+local function aimTargetValid(m)
+    if not m or not m.Parent then return false end
+    local hl = outlines[m]
+    if not hl or not hl.Enabled then return false end
+    local ok, alive = pcall(isAlive, m)
+    if not ok or not alive then return false end
+    local cam = Workspace.CurrentCamera
+    if not cam then return false end
+    local okP, pivot = pcall(function() return m:GetPivot() end)
+    if not okP or not pivot then return false end
+    local dist = (pivot.Position - cam.CFrame.Position).Magnitude
+    if dist > CONFIG.aim.rangeStuds then return false end
+    local nearRange = CONFIG.aim.nearRange or 0
+    if dist <= nearRange then return true, 1, dist end
+    local px = crosshairDist(m)
+    if px > CONFIG.aim.rangePx then return false end
+    return true, 2, px
+end
+
+local function aimStep()
+    if cleaned or not enabled or not CONFIG.aim.enabled then
+        aimTarget = nil
+        return
+    end
+    local now = os.clock()
+    local okCur, curTier, curMetric = aimTargetValid(aimTarget)
+    if not okCur then
+        local pick = pickAimTarget()
+        aimTarget = pick and pick.model or nil
+        aimPickAt = now
+    elseif (now - aimPickAt) >= (CONFIG.aim.repickSec or 0.1) then
+        -- 周期重评估：近距层可抢占远距层；同层需优于 swapGain 才换（防抖）
+        aimPickAt = now
+        local pick = pickAimTarget()
+        if pick and pick.model ~= aimTarget then
+            local better = false
+            if pick.tier < curTier then
+                better = true
+            elseif pick.tier == curTier then
+                better = pick.metric < curMetric * (CONFIG.aim.swapGain or 0.75)
+            end
+            if better then aimTarget = pick.model end
+        end
+    end
+    if not aimTarget then return end
+    local point = getAimPoint(aimTarget)
+    if not point then aimTarget = nil; return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local camPos = cam.CFrame.Position
+    if (point - camPos).Magnitude < 0.5 then return end
+    cam.CFrame = CFrame.lookAt(camPos, point)
+end
+
+--==================== UI ====================
+local function getGuiParent()
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    return CoreGui
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name           = "CreatureOutlineUI"
+gui.ResetOnSpawn   = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder   = 999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+do
+    if type(syn) == "table" and syn.protect_gui then
+        pcall(function() syn.protect_gui(gui) end)
+    end
+    local ok = pcall(function() gui.Parent = getGuiParent() end)
+    if not ok or not gui.Parent then
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+end
+
+local SIZE_EXPANDED  = UDim2.new(0, 156, 0, 273)
+local SIZE_COLLAPSED = UDim2.new(0, 132, 0, 18)
+
+local main = Instance.new("Frame")
+main.Size             = SIZE_EXPANDED
+main.Position         = UDim2.new(0, 12, 0, 60)
+main.BackgroundColor3 = Color3.fromRGB(26, 26, 30)
+main.BackgroundTransparency = 0.12
+main.BorderSizePixel  = 0
+main.Parent           = gui
+
+local mc = Instance.new("UICorner"); mc.CornerRadius = UDim.new(0, 7); mc.Parent = main
+local mStroke = Instance.new("UIStroke"); mStroke.Color = Color3.fromRGB(150, 40, 40); mStroke.Thickness = 1; mStroke.Parent = main
+
+local titleBar = Instance.new("Frame")
+titleBar.Size             = UDim2.new(1, 0, 0, 18)
+titleBar.BackgroundColor3 = Color3.fromRGB(46, 30, 32)
+titleBar.BorderSizePixel  = 0
+titleBar.Parent           = main
+local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 7); tc.Parent = titleBar
+
+local titleText = Instance.new("TextLabel")
+titleText.Size                   = UDim2.new(1, -32, 1, 0)
+titleText.Position               = UDim2.new(0, 7, 0, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text                   = "生物描边"
+titleText.TextColor3             = Color3.fromRGB(255, 215, 215)
+titleText.Font                   = Enum.Font.GothamBold
+titleText.TextSize               = 11
+titleText.TextXAlignment         = Enum.TextXAlignment.Left
+titleText.Parent                 = titleBar
+
+local dragArea = Instance.new("TextButton")
+dragArea.Size                   = UDim2.new(1, 0, 1, 0)
+dragArea.BackgroundTransparency = 1
+dragArea.Text                   = ""
+dragArea.AutoButtonColor        = false
+dragArea.ZIndex                 = 1
+dragArea.Parent                 = titleBar
+
+local collapseBtn = Instance.new("TextButton")
+collapseBtn.Size             = UDim2.new(0, 16, 0, 16)
+collapseBtn.Position         = UDim2.new(1, -18, 0, 1)
+collapseBtn.BackgroundColor3 = Color3.fromRGB(78, 52, 56)
+collapseBtn.BackgroundTransparency = 0.2
+collapseBtn.BorderSizePixel  = 0
+collapseBtn.Text             = "−"
+collapseBtn.TextColor3       = Color3.fromRGB(255, 225, 225)
+collapseBtn.Font             = Enum.Font.GothamBold
+collapseBtn.TextSize         = 14
+collapseBtn.AutoButtonColor  = true
+collapseBtn.ZIndex           = 2
+collapseBtn.Parent           = titleBar
+local cbc = Instance.new("UICorner"); cbc.CornerRadius = UDim.new(0, 4); cbc.Parent = collapseBtn
+
+local body = Instance.new("Frame")
+body.Size                   = UDim2.new(1, -12, 0, 245)
+body.Position               = UDim2.new(0, 6, 0, 22)
+body.BackgroundTransparency = 1
+body.Parent                 = main
+
+local layout = Instance.new("UIListLayout")
+layout.Padding   = UDim.new(0, 3)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent    = body
+
+local function newBtn(parent, text, color, size, pos)
+    local b = Instance.new("TextButton")
+    b.Size             = size
+    b.Position         = pos or UDim2.new(0, 0, 0, 0)
+    b.BackgroundColor3 = color
+    b.BorderSizePixel  = 0
+    b.Text             = text
+    b.TextColor3       = Color3.new(1, 1, 1)
+    b.Font             = Enum.Font.GothamMedium
+    b.TextSize         = 11
+    b.AutoButtonColor  = true
+    b.Parent           = parent
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = b
+    return b
+end
+
+-- 可点击输入的数字框：点一下弹键盘；留空或非法则保持原值
+local function newNumBox(parent, text, size, pos)
+    local b = Instance.new("TextBox")
+    b.Size             = size
+    b.Position         = pos or UDim2.new(0, 0, 0, 0)
+    b.BackgroundColor3 = Color3.fromRGB(52, 60, 78)
+    b.BorderSizePixel  = 0
+    b.Text             = text
+    b.PlaceholderText  = "输入数字"
+    b.TextColor3       = Color3.new(1, 1, 1)
+    b.Font             = Enum.Font.GothamMedium
+    b.TextSize         = 11
+    b.ClearTextOnFocus = true
+    b.Parent           = parent
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = b
+    return b
+end
+
+local topRow = Instance.new("Frame")
+topRow.Size                   = UDim2.new(1, 0, 0, 28)
+topRow.BackgroundTransparency = 1
+topRow.LayoutOrder            = 1
+topRow.Parent                 = body
+
+local toggleBtn  = newBtn(topRow, "描边 开", Color3.fromRGB(56, 140, 84), UDim2.new(0.5, -2, 1, 0))
+local protectBtn = newBtn(topRow, "保护", Color3.fromRGB(64, 76, 96), UDim2.new(0.5, -2, 1, 0), UDim2.new(0.5, 2, 0, 0))
+
+local rowFrame = Instance.new("Frame")
+rowFrame.Size                   = UDim2.new(1, 0, 0, 28)
+rowFrame.BackgroundTransparency = 1
+rowFrame.LayoutOrder            = 2
+rowFrame.Parent                 = body
+
+local rescanBtn = newBtn(rowFrame, "立即补扫", Color3.fromRGB(52, 96, 150), UDim2.new(0.5, -2, 1, 0))
+local diagBtn   = newBtn(rowFrame, "导出诊断", Color3.fromRGB(96, 84, 140), UDim2.new(0.5, -2, 1, 0), UDim2.new(0.5, 2, 0, 0))
+
+local modeBtn = newBtn(body, "模式：不限", Color3.fromRGB(70, 70, 110), UDim2.new(1, 0, 0, 28))
+modeBtn.LayoutOrder = 3
+
+local exitBtn = newBtn(body, "退出并清理", Color3.fromRGB(160, 52, 52), UDim2.new(1, 0, 0, 28))
+exitBtn.LayoutOrder = 8
+
+local aimRow = Instance.new("Frame")
+aimRow.Size                   = UDim2.new(1, 0, 0, 28)
+aimRow.BackgroundTransparency = 1
+aimRow.LayoutOrder            = 4
+aimRow.Parent                 = body
+
+local aimBtn  = newBtn(aimRow, "自瞄：关", Color3.fromRGB(70, 70, 110), UDim2.new(0.5, -2, 1, 0))
+local partBtn = newBtn(aimRow, partLabel(CONFIG.aim.partName), Color3.fromRGB(64, 82, 110), UDim2.new(0.5, -2, 1, 0), UDim2.new(0.5, 2, 0, 0))
+
+local rangeRow = Instance.new("Frame")
+rangeRow.Size                   = UDim2.new(1, 0, 0, 28)
+rangeRow.BackgroundTransparency = 1
+rangeRow.LayoutOrder            = 5
+rangeRow.Parent                 = body
+
+local rangeLabel = newNumBox(rangeRow, string.format("屏距 %dpx", CONFIG.aim.rangePx), UDim2.new(0.5, -2, 1, 0))
+rangeLabel.FocusLost:Connect(function()
+    if cleaned then return end
+    local v = tonumber((rangeLabel.Text or ""):match("%d+"))
+    if not v then
+        rangeLabel.Text = string.format("屏距 %dpx", CONFIG.aim.rangePx)
+        return
+    end
+    CONFIG.aim.rangePx = math.clamp(v, 20, 700)
+    rangeLabel.Text = string.format("屏距 %dpx", CONFIG.aim.rangePx)
+end)
+local rangeMinus = newBtn(rangeRow, "−", Color3.fromRGB(88, 62, 62), UDim2.new(0.25, -2, 1, 0), UDim2.new(0.5, 2, 0, 0))
+local rangePlus  = newBtn(rangeRow, "+", Color3.fromRGB(62, 88, 62), UDim2.new(0.25, -2, 1, 0), UDim2.new(0.75, 2, 0, 0))
+
+local distRow = Instance.new("Frame")
+distRow.Size                   = UDim2.new(1, 0, 0, 28)
+distRow.BackgroundTransparency = 1
+distRow.LayoutOrder            = 6
+distRow.Parent                 = body
+
+local distLabel = newNumBox(distRow, string.format("距离 %dm", CONFIG.aim.rangeStuds), UDim2.new(0.5, -2, 1, 0))
+distLabel.FocusLost:Connect(function()
+    if cleaned then return end
+    local v = tonumber((distLabel.Text or ""):match("%d+"))
+    if not v then
+        distLabel.Text = string.format("距离 %dm", CONFIG.aim.rangeStuds)
+        return
+    end
+    CONFIG.aim.rangeStuds = math.clamp(v, 10, 2000)
+    distLabel.Text = string.format("距离 %dm", CONFIG.aim.rangeStuds)
+end)
+local distMinus = newBtn(distRow, "−", Color3.fromRGB(88, 62, 62), UDim2.new(0.25, -2, 1, 0), UDim2.new(0.5, 2, 0, 0))
+local distPlus  = newBtn(distRow, "+", Color3.fromRGB(62, 88, 62), UDim2.new(0.25, -2, 1, 0), UDim2.new(0.75, 2, 0, 0))
+
+local nearRow = Instance.new("Frame")
+nearRow.Size                   = UDim2.new(1, 0, 0, 28)
+nearRow.BackgroundTransparency = 1
+nearRow.LayoutOrder            = 7
+nearRow.Parent                 = body
+
+local nearLabel = newNumBox(nearRow, string.format("近距 %dm", CONFIG.aim.nearRange), UDim2.new(0.5, -2, 1, 0))
+nearLabel.FocusLost:Connect(function()
+    if cleaned then return end
+    local v = tonumber((nearLabel.Text or ""):match("%d+"))
+    if not v then
+        nearLabel.Text = string.format("近距 %dm", CONFIG.aim.nearRange)
+        return
+    end
+    CONFIG.aim.nearRange = math.clamp(v, 5, 1000)
+    nearLabel.Text = string.format("近距 %dm", CONFIG.aim.nearRange)
+end)
+local nearMinus = newBtn(nearRow, "−", Color3.fromRGB(88, 62, 62), UDim2.new(0.25, -2, 1, 0), UDim2.new(0.5, 2, 0, 0))
+local nearPlus  = newBtn(nearRow, "+", Color3.fromRGB(62, 88, 62), UDim2.new(0.25, -2, 1, 0), UDim2.new(0.75, 2, 0, 0))
+
+--==================== 视口限制 ====================
+local function clampToScreen()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local vs = cam.ViewportSize
+    local sz = main.AbsoluteSize
+    local maxX = math.max(6, vs.X - sz.X - 6)
+    local maxY = math.max(6, vs.Y - sz.Y - 6)
+    local cx, cy = main.Position.X.Offset, main.Position.Y.Offset
+    local nx = math.clamp(cx, 6, maxX)
+    local ny = math.clamp(cy, 6, maxY)
+    if nx ~= cx or ny ~= cy then
+        main.Position = UDim2.new(0, nx, 0, ny)
+    end
+end
+
+--==================== 折叠 ====================
+local function setCollapsed(v)
+    collapsed = v
+    body.Visible  = not v
+    titleBar.Size = UDim2.new(1, 0, 0, 18)
+    if v then
+        main.Size          = SIZE_COLLAPSED
+        titleText.TextSize = 10
+        collapseBtn.Text   = "+"
+    else
+        main.Size          = SIZE_EXPANDED
+        titleText.TextSize = 11
+        collapseBtn.Text   = "−"
+    end
+    lastTitle = ""
+    pcall(function() updateTitle() end)
+    task.defer(function() pcall(clampToScreen) end)
+end
+
+collapseBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    setCollapsed(not collapsed)
+end)
+
+do
+    local cam0 = Workspace.CurrentCamera
+    if cam0 then
+        track(cam0:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+            pcall(clampToScreen)
+        end))
+    end
+    task.defer(function() pcall(clampToScreen) end)
+end
+
+--==================== 标题 ====================
+function updateTitle()
+    local n = countVisible()
+    local flag = logDirOK and "" or " ✗"
+    local modeTag = (CONFIG.capMode == "nearest") and "·近" or ""
+    local txt
+    if collapsed then
+        txt = string.format("描边·%d%s", n, modeTag)
+    else
+        txt = "生物描边" .. flag
+    end
+    if CONFIG.debug then txt = txt .. " (" .. n .. ")" end
+    if txt ~= lastTitle then
+        lastTitle = txt
+        titleText.Text = txt
+    end
+    local btn = enabled and string.format("描边 开·%d", n) or "描边 关"
+    if btn ~= lastBtnText then
+        lastBtnText = btn
+        toggleBtn.Text = btn
+    end
+    local pb = string.format("保护 %d", #protectList)
+    if protectBtn.Text ~= pb then protectBtn.Text = pb end
+end
+
+--==================== 拖动 ====================
+dragArea.InputBegan:Connect(function(input)
+    local t = input.UserInputType
+    if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+        dragging, dragStart, startPos = true, input.Position, main.Position
+        local c1, c2
+        c1 = UserInputService.InputChanged:Connect(function(i)
+            if not dragging then return end
+            local it = i.UserInputType
+            if it == Enum.UserInputType.MouseMovement or it == Enum.UserInputType.Touch then
+                local d = i.Position - dragStart
+                main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                          startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end)
+        c2 = UserInputService.InputEnded:Connect(function(i)
+            local it = i.UserInputType
+            if it == Enum.UserInputType.MouseButton1 or it == Enum.UserInputType.Touch then
+                dragging = false
+                if c1 then c1:Disconnect() end
+                if c2 then c2:Disconnect() end
+                pcall(clampToScreen)
+            end
+        end)
+    end
+end)
+
+--==================== 事件 ====================
+local function onAdded(obj)
+    if cleaned then return end
+    if obj:IsA("Model") then
+        if hasPrefix(obj.Name) then pending[obj] = true; return end
+        local p = obj.Parent
+        if p and CONFIG.folderWhitelist[p.Name] then pending[obj] = true end
+    elseif obj:IsA("Humanoid") or obj:IsA("AnimationController") then
+        local m = obj.Parent
+        if m and m:IsA("Model") and not isMyCharacter(m) then pending[m] = true end
+    end
+end
+
+track(Workspace.DescendantAdded:Connect(function(obj)
+    if not enabled then return end
+    pcall(onAdded, obj)
+end))
+
+--==================== 清理 ====================
+local cleanup
+
+cleanup = function()
+    if cleaned then return end
+    cleaned = true
+    running = false
+    enabled = false
+    pcall(flushLines, true)
+    pcall(clearAll)
+    pcall(function() RunService:UnbindFromRenderStep("CreatureAim") end)
+    watchedList = {}
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    conns = {}
+    pcall(function() if gui then gui:Destroy() end end)
+    if _G.__CREATURE_OUTLINE_V3 and _G.__CREATURE_OUTLINE_V3.cleanup == cleanup then
+        _G.__CREATURE_OUTLINE_V3 = nil
+    end
+end
+
+--==================== 按钮 ====================
+toggleBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    enabled = not enabled
+    if enabled then
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(56, 140, 84)
+        pcall(function() doScan(true) end)
+    else
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(110, 86, 40)
+        pcall(clearAll)
+    end
+    pcall(updateTitle)
+end)
+
+rescanBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    pcall(flushPending)
+    pcall(function() doScan(true) end)
+    rescanBtn.Text = "已补扫"
+    task.delay(1, function() if not cleaned then rescanBtn.Text = "立即补扫" end end)
+    pcall(updateTitle)
+end)
+
+modeBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    if CONFIG.capMode == "nearest" then
+        CONFIG.capMode = "off"
+        modeBtn.Text = "模式：不限"
+        modeBtn.BackgroundColor3 = Color3.fromRGB(70, 70, 110)
+    else
+        CONFIG.capMode = "nearest"
+        modeBtn.Text = string.format("模式：最近%d", CONFIG.nearestCap)
+        modeBtn.BackgroundColor3 = Color3.fromRGB(120, 90, 40)
+        pcall(function() doScan(true) end)
+    end
+    pcall(updateTitle)
+end)
+
+diagBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    local ok, diag = pcall(buildDiag)
+    if not ok then
+        diagBtn.Text = "诊断失败"
+        task.delay(1.5, function() if not cleaned then diagBtn.Text = "导出诊断" end end)
+        return
+    end
+    flushLines(true)
+
+    -- 同时把尸体记录快照追加进去
+    local extra = "\n\n===== CORPSE SNAPSHOT " .. #corpseRecords .. " ====="
+    for _, r in ipairs(corpseRecords) do
+        extra = extra .. string.format("\n[%s] %s | %s | H=%s | 消失=%s | 曲线=%s | %s",
+            r.tDeath, r.name, r.cause, yn(r.hasH),
+            r.fade and (r.fade .. "s") or "?", table.concat(r.samples, " > "), r.path)
+    end
+
+    local path = writeText(CONFIG.diagLogName, diag .. extra .. "\n", false)
+    if type(setclipboard) == "function" then
+        pcall(setclipboard, diag .. extra)
+    end
+    if path then
+        diagBtn.Text = "已写盘"
+    elseif logDirOK == nil then
+        diagBtn.Text = "写盘失败·已复制"
+    else
+        diagBtn.Text = "已复制"
+    end
+    task.delay(1.8, function() if not cleaned then diagBtn.Text = "导出诊断" end end)
+end)
+
+exitBtn.MouseButton1Click:Connect(function()
+    cleanup()
+end)
+
+aimBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.enabled = not CONFIG.aim.enabled
+    aimTarget = nil
+    if CONFIG.aim.enabled then
+        aimBtn.Text = "自瞄：开"
+        aimBtn.BackgroundColor3 = Color3.fromRGB(56, 140, 84)
+    else
+        aimBtn.Text = "自瞄：关"
+        aimBtn.BackgroundColor3 = Color3.fromRGB(70, 70, 110)
+    end
+end)
+
+partBtn.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    local cur, idx = CONFIG.aim.partName, 1
+    for i = 1, #PART_MODES do
+        if PART_MODES[i] == cur then idx = i end
+    end
+    local nxt = PART_MODES[(idx % #PART_MODES) + 1]
+    CONFIG.aim.partName = nxt
+    partBtn.Text = partLabel(nxt)
+    aimTarget = nil
+end)
+
+local function clampAim()
+    CONFIG.aim.rangePx    = math.clamp(CONFIG.aim.rangePx, 20, 700)
+    CONFIG.aim.rangeStuds = math.clamp(CONFIG.aim.rangeStuds, 10, 2000)
+    rangeLabel.Text = string.format("屏距 %dpx", CONFIG.aim.rangePx)
+    distLabel.Text  = string.format("距离 %dm", CONFIG.aim.rangeStuds)
+end
+
+rangeMinus.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.rangePx = CONFIG.aim.rangePx - CONFIG.aim.stepPx
+    pcall(clampAim)
+end)
+
+rangePlus.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.rangePx = CONFIG.aim.rangePx + CONFIG.aim.stepPx
+    pcall(clampAim)
+end)
+
+distMinus.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.rangeStuds = CONFIG.aim.rangeStuds - CONFIG.aim.stepStuds
+    pcall(clampAim)
+end)
+
+distPlus.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.rangeStuds = CONFIG.aim.rangeStuds + CONFIG.aim.stepStuds
+    pcall(clampAim)
+end)
+
+-- 自瞄渲染循环：紧跟 Camera 优先级之后覆盖朝向
+RunService:BindToRenderStep("CreatureAim", Enum.RenderPriority.Camera.Value + 1, function()
+    pcall(aimStep)
+end)
+
+--==================== 保护交互（短按添加 / 长按管理） ====================
+local dialogOpen = false
+local dlgEntry = nil
+local pressState = nil
+
+local dlg = Instance.new("Frame")
+dlg.Size             = UDim2.new(0, 210, 0, 96)
+dlg.Position         = UDim2.new(0.5, -105, 0.5, -48)
+dlg.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+dlg.BackgroundTransparency = 0.05
+dlg.BorderSizePixel  = 0
+dlg.Visible          = false
+dlg.ZIndex           = 30
+dlg.Parent           = gui
+local dlgC = Instance.new("UICorner"); dlgC.CornerRadius = UDim.new(0, 8); dlgC.Parent = dlg
+local dlgS = Instance.new("UIStroke"); dlgS.Color = Color3.fromRGB(180, 60, 60); dlgS.Thickness = 1; dlgS.Parent = dlg
+
+local dlgTitle = Instance.new("TextLabel")
+dlgTitle.Size                   = UDim2.new(1, -16, 0, 36)
+dlgTitle.Position               = UDim2.new(0, 8, 0, 6)
+dlgTitle.BackgroundTransparency = 1
+dlgTitle.Text                   = ""
+dlgTitle.TextColor3             = Color3.fromRGB(255, 220, 220)
+dlgTitle.Font                   = Enum.Font.GothamMedium
+dlgTitle.TextSize               = 12
+dlgTitle.TextWrapped            = true
+dlgTitle.TextXAlignment         = Enum.TextXAlignment.Left
+dlgTitle.ZIndex                 = 31
+dlgTitle.Parent                 = dlg
+
+local dlgCancel = newBtn(dlg, "取消", Color3.fromRGB(70, 70, 110), UDim2.new(0.5, -6, 0, 30), UDim2.new(0, 8, 0, 56))
+dlgCancel.ZIndex = 31
+local dlgDelete = newBtn(dlg, "删除", Color3.fromRGB(160, 52, 52), UDim2.new(0.5, -6, 0, 30), UDim2.new(0.5, -2, 0, 56))
+dlgDelete.ZIndex = 31
+
+local function closeDialog()
+    dialogOpen = false
+    dlg.Visible = false
+    dlgEntry = nil
+end
+
+local function openDialog(entry)
+    dialogOpen = true
+    dlgEntry = entry
+    dlgTitle.Text = protectDisplayName(entry) .. "\n已在保护列表"
+    dlg.Visible = true
+end
+
+dlgCancel.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    closeDialog()
+end)
+
+dlgDelete.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    if dlgEntry then
+        local i = protectIndexOf(dlgEntry.model)
+        if i then removeProtectAt(i) end
+    end
+    closeDialog()
+    pcall(updateTitle)
+end)
+
+-- 长按打开的列表管理窗口
+local mgr = Instance.new("Frame")
+mgr.Size             = UDim2.new(0, 236, 0, 262)
+mgr.Position         = UDim2.new(0.5, -118, 0.5, -131)
+mgr.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+mgr.BorderSizePixel  = 0
+mgr.Visible          = false
+mgr.ZIndex           = 30
+mgr.Parent           = gui
+local mgrC = Instance.new("UICorner"); mgrC.CornerRadius = UDim.new(0, 8); mgrC.Parent = mgr
+local mgrS = Instance.new("UIStroke"); mgrS.Color = Color3.fromRGB(150, 40, 40); mgrS.Thickness = 1; mgrS.Parent = mgr
+
+local mgrTitle = Instance.new("TextLabel")
+mgrTitle.Size                   = UDim2.new(1, -16, 0, 24)
+mgrTitle.Position               = UDim2.new(0, 8, 0, 6)
+mgrTitle.BackgroundTransparency = 1
+mgrTitle.Text                   = "保护列表"
+mgrTitle.TextColor3             = Color3.fromRGB(255, 215, 215)
+mgrTitle.Font                   = Enum.Font.GothamBold
+mgrTitle.TextSize               = 12
+mgrTitle.TextXAlignment         = Enum.TextXAlignment.Left
+mgrTitle.ZIndex                 = 31
+mgrTitle.Parent                 = mgr
+
+local mgrScroll = Instance.new("ScrollingFrame")
+mgrScroll.Size               = UDim2.new(1, -16, 0, 158)
+mgrScroll.Position           = UDim2.new(0, 8, 0, 32)
+mgrScroll.BackgroundColor3   = Color3.fromRGB(20, 20, 24)
+mgrScroll.BorderSizePixel    = 0
+mgrScroll.CanvasSize         = UDim2.new(0, 0, 0, 0)
+mgrScroll.ScrollBarThickness = 4
+mgrScroll.ZIndex             = 31
+mgrScroll.Parent             = mgr
+local mgrL = Instance.new("UIListLayout"); mgrL.Padding = UDim.new(0, 4); mgrL.Parent = mgrScroll
+
+local mgrClear = newBtn(mgr, "一键清空", Color3.fromRGB(150, 60, 60), UDim2.new(0.5, -6, 0, 30), UDim2.new(0, 8, 0, 222))
+mgrClear.ZIndex = 31
+local mgrClose = newBtn(mgr, "关闭", Color3.fromRGB(70, 70, 110), UDim2.new(0.5, -6, 0, 30), UDim2.new(0.5, -2, 0, 222))
+mgrClose.ZIndex = 31
+
+local function refreshMgr()
+    for _, ch in ipairs(mgrScroll:GetChildren()) do
+        if ch:IsA("Frame") then ch:Destroy() end
+    end
+    mgrTitle.Text = string.format("保护列表 (%d)", #protectList)
+    local y = 0
+    for i = 1, #protectList do
+        local e = protectList[i]
+        local row = Instance.new("Frame")
+        row.Size             = UDim2.new(1, -6, 0, 26)
+        row.Position         = UDim2.new(0, 0, 0, y)
+        row.BackgroundColor3 = Color3.fromRGB(34, 34, 42)
+        row.BorderSizePixel  = 0
+        row.ZIndex           = 32
+        row.Parent           = mgrScroll
+        local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 4); rc.Parent = row
+
+        local tb = Instance.new("TextBox")
+        tb.Size                   = UDim2.new(1, -44, 1, -4)
+        tb.Position               = UDim2.new(0, 4, 0, 2)
+        tb.BackgroundTransparency = 1
+        tb.Text                   = (e.note ~= "" and e.note) or e.name
+        tb.PlaceholderText        = e.name
+        tb.TextColor3             = Color3.fromRGB(230, 230, 235)
+        tb.Font                   = Enum.Font.GothamMedium
+        tb.TextSize               = 11
+        tb.TextXAlignment         = Enum.TextXAlignment.Left
+        tb.TextTruncate           = Enum.TextTruncate.AtEnd
+        tb.ClearTextOnFocus       = false
+        tb.ZIndex                 = 33
+        tb.Parent                 = row
+        tb.FocusLost:Connect(function()
+            local txt = tb.Text
+            if txt == "" or txt == e.name then
+                e.note = ""
+                tb.Text = e.name
+            else
+                e.note = txt
+            end
+        end)
+
+        local del = newBtn(row, "删", Color3.fromRGB(150, 60, 60), UDim2.new(0, 36, 1, -4), UDim2.new(1, -40, 0, 2))
+        del.TextSize = 10
+        del.ZIndex = 33
+        del.MouseButton1Click:Connect(function()
+            if cleaned then return end
+            local idx = protectIndexOf(e.model)
+            if idx then removeProtectAt(idx) end
+            pcall(refreshMgr)
+            pcall(updateTitle)
+        end)
+
+        y = y + 30
+    end
+    mgrScroll.CanvasSize = UDim2.new(0, 0, 0, y)
+end
+
+mgrClear.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    clearProtect()
+    pcall(refreshMgr)
+    pcall(updateTitle)
+end)
+
+mgrClose.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    mgr.Visible = false
+end)
+
+local function openMgr()
+    closeDialog()
+    refreshMgr()
+    mgr.Visible = true
+end
+
+-- 短按：准星内最近目标 → 添加；已存在则弹「取消·删除」
+local function shortPress()
+    if dialogOpen then closeDialog(); return end
+    if mgr.Visible then mgr.Visible = false; return end
+    local m = pickCrosshairModel()
+    if not m then return end
+    local i = protectIndexOf(m)
+    if i then
+        openDialog(protectList[i])
+    else
+        addProtect(m)
+        pcall(updateTitle)
+    end
+end
+
+protectBtn.InputBegan:Connect(function(input)
+    if cleaned then return end
+    local t = input.UserInputType
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then return end
+    local st = { fired = false }
+    pressState = st
+    task.delay(CONFIG.protect.longPressSec, function()
+        if cleaned then return end
+        if pressState == st and not st.fired then
+            st.fired = true
+            pressState = nil
+            pcall(openMgr)
+        end
+    end)
+end)
+
+protectBtn.InputEnded:Connect(function(input)
+    if cleaned then return end
+    local t = input.UserInputType
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then return end
+    local st = pressState
+    pressState = nil
+    if not st or st.fired then return end
+    pcall(shortPress)
+end)
+
+nearMinus.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.nearRange = math.clamp(CONFIG.aim.nearRange - CONFIG.aim.stepNear, 5, 1000)
+    nearLabel.Text = string.format("近距 %dm", CONFIG.aim.nearRange)
+end)
+
+nearPlus.MouseButton1Click:Connect(function()
+    if cleaned then return end
+    CONFIG.aim.nearRange = math.clamp(CONFIG.aim.nearRange + CONFIG.aim.stepNear, 5, 1000)
+    nearLabel.Text = string.format("近距 %dm", CONFIG.aim.nearRange)
+end)
+
+--==================== 主循环 ====================
+task.spawn(function()
+    local acc, ticks, lineAcc, scrAcc = 0, 0, 0, 0
+    while running do
+        local ok = pcall(function()
+            if not enabled then
+                pending = {}
+                return
+            end
+            acc = acc + CONFIG.tickStep
+            lineAcc = lineAcc + 1
+            flushPending()
+            checkRemoved()
+            if acc >= CONFIG.scanInterval then
+                acc = 0
+                ticks = ticks + 1
+                doScan((ticks % CONFIG.fullScanEveryTicks) == 0)
+            end
+            if CONFIG.screenOnly then
+                scrAcc = scrAcc + CONFIG.tickStep
+                if scrAcc >= CONFIG.screenInterval then
+                    scrAcc = 0
+                    pcall(function() doScan(false) end)
+                end
+            end
+            if lineAcc % CONFIG.flushLinesEvery == 0 then flushLines(true) end
+            updateTitle()
+        end)
+        if ok then
+            failCount = 0
+        else
+            failCount = failCount + 1
+            if failCount >= 3 then
+                failCount = 0
+                pcall(function()
+                    pending = {}
+                    outlines = setmetatable({}, { __mode = "k" })
+                end)
+            end
+        end
+        task.wait(CONFIG.tickStep)
+    end
+end)
+
+-- 启动：探测写盘 + 首次扫描
+task.spawn(function()
+    pcall(function() probeWrite() end)
+    if not enabled then return end
+    pcall(function() doScan(true) end)
+    pcall(updateTitle)
+end)
+
+_G.__CREATURE_OUTLINE_V3 = {
+    version = "1.9",
+    cleanup = cleanup,
+    config  = CONFIG,
+    diag    = buildDiag,
+    count   = function() return countVisible() end,
+    logDir  = function() return logDirOK end,
+}
+
+print("[生物描边] v1.9 已加载：周期重评估自瞄 + 出屏即清除")
