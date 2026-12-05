@@ -12,6 +12,7 @@ local SCRIPT_LIST = {
     { name = "强制跳跃", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/强制跳跃.txt" },
     { name = "次元斩", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/次元斩.txt" },
     { name = "记录传送", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/记录传送.txt" },
+    { name = "生物描边", url = "https://raw.githubusercontent.com/zup-pos/fei/refs/heads/main/生物描边.txt" },
 }
 
 local MIRRORS = {
